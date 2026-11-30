@@ -1,6 +1,6 @@
 {
   "name": "mihomo-cli",
-  "version": "26.11.120",
+  "version": "26.12.121",
   "type": "module",
   "description": "A terminal-based mihomo (Clash.Meta) client for macOS",
   "bin": {
