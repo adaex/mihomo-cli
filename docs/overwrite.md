@@ -29,7 +29,7 @@
 
 普通键对映射逐键深度合并，对数组整体替换。带条件的修改，例如按 `name` 查找元素、找不到时跳过或追加，应写 JS 脚本，不引入更多声明式操作符
 
-`~key` / `~?key` / `<key>` 不是现行语法，写入会报错并提示改用 JS 脚本
+不支持其他顶层操作符字符（如 `~`、`<key>` 或重复的 `++`），写入会直接报错并提示改用合法操作符或 JS 脚本
 
 嵌套映射中的键一律按字面名合并，`+` / `!` 不再被解释为操作符。这允许直接使用 mihomo 原生通配键：
 
@@ -82,7 +82,7 @@ export default function (config, ctx) {
 
 - **必须同步**：返回 Promise 会报错
 - **全信任**：脚本以当前用户身份运行，不沙箱、不超时，不要安装来路不明的脚本
-- **执行顺序**：脚本看到的是订阅原始配置，读不到后续 YAML 注入内容
+- **执行顺序**：脚本看到的是应用了默认 `tolerance` 与国内 DNS 去重后的订阅配置，读不到后续 YAML 注入内容
 - **系统锁定项不可改**：脚本输出中的入站与控制面锁定键会在之后剥除并提示
 - **`ow` / `status` 也会加载模块**：模块顶层代码随之执行；`status` 不调用导出的变换函数，但不能被理解为不执行任何用户代码
 - **变换函数的执行入口**：`config` / `doctor` / `start` 构建配置时调用；`doctor` 也会执行变换，以便做真实校验
@@ -180,6 +180,37 @@ proxy-providers:
 ```
 
 provider 节点与订阅节点可在分组和 Web UI 中选择。若要让订阅已有分组也使用第二机场，写 JS 脚本按 `name` 找到分组并添加 `use`；找不到时用 `ctx.warn` 提示并跳过，不要新建字段不全的分组
+
+## 国内域名 DNS 使用独立 MRS 规则集（可选模板）
+
+若订阅使用的精简 `geosite.dat` 对部分国内域名漏判，可在覆写中将国内域名 DNS 策略显式替换为上游独立的 `.mrs` 规则集（按你当前网络可用的规则集源自行配置 URL）：
+
+```yaml
+# ~/.mihomo-cli/overwrite.dns-mrs.yaml
+rule-providers:
+  cn-domain:
+    type: http
+    behavior: domain
+    format: mrs
+    proxy: DIRECT
+    interval: 86400
+    path: ./provider/rule-set/cn.mrs
+    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.mrs
+  private-domain:
+    type: http
+    behavior: domain
+    format: mrs
+    proxy: DIRECT
+    interval: 86400
+    path: ./provider/rule-set/private.mrs
+    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/private.mrs
+
+dns:
+  nameserver-policy:
+    'rule-set:cn-domain,private-domain':
+      - https://223.5.5.5/dns-query
+      - https://1.12.12.12/dns-query
+```
 
 ## 用 ssh -D 做节点
 

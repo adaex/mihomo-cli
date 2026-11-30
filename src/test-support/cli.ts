@@ -110,18 +110,6 @@ export function spawnCli(
   return { child, done };
 }
 
-/**
- * 在隔离子进程里读停止计数（PATHS 在模块加载时固化 MIHOMO_CLI_DIR，必须起子进程；
- * 用 stop-epoch.ts 的真实 readStopEpoch，不在测试里另抄一份解析）。
- * stop.spec 与 reset.spec 的 epoch 断言共用。
- */
-export function readEpochIn(dataDir: string): number {
-  const code = `const { readStopEpoch } = await import(${JSON.stringify(moduleUrl('src/stop-epoch.ts'))}); process.stdout.write(String(readStopEpoch()));`;
-  const r = runModule(code, dataDir, { env: { MIHOMO_CLI_ALLOW_ANY_PLATFORM: '1' } });
-  if (r.status !== 0) throw new Error(`读取 epoch 子进程失败: ${r.stderr}`);
-  return Number.parseInt(r.stdout.trim(), 10);
-}
-
 /** 源码模块的 file URL，供 runModule 的 code 里 `await import(...)` 拼进模板字符串 */
 export function moduleUrl(rel: string): string {
   return pathToFileURL(path.resolve(rel)).href;

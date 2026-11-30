@@ -30,11 +30,13 @@ export function firstLine(text: string): string {
  * 保留 \t 和 \n，其余 C0 控制字符与 ESC 序列一律剥除。
  */
 export function sanitizeTerminal(s: string): string {
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: 消毒必须匹配 ESC 序列
-  const ansiEscape = /\x1b\[[0-9;]*[a-zA-Z]/g;
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: 消毒必须匹配 C0 控制字符
-  const controlChars = /[\x00-\x08\x0b\x0c\x0d\x0e-\x1f]/g;
-  return s.replace(ansiEscape, '').replace(controlChars, '');
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: 消毒必须匹配 OSC 序列（如 OSC 52 剪贴板、OSC 8 链接）
+  const oscEscape = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: 消毒必须匹配完整 ECMA-48 CSI 序列（含 ? 私有参数）
+  const ansiEscape = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: 消毒必须匹配 C0、DEL 与 C1 控制字符
+  const controlChars = /[\x00-\x08\x0b\x0c\x0d\x0e-\x1f\x7f-\x9f]/g;
+  return s.replace(oscEscape, '').replace(ansiEscape, '').replace(controlChars, '');
 }
 
 /**
@@ -97,11 +99,7 @@ export function maskUrl(url: string): string {
       .join('/');
     return parsed.toString();
   } catch {
-    // 无法解析的畸形输入（复制不全的订阅 URL、误把整条 token 当 URL 粘入等）：
-    // 只保留前缀——token 位于 query（尾部）或整条就是凭据，保头舍尾既留排错线索
-    // （scheme/host 在头部）又不把凭据带进错误消息（fuzz 抓出旧「前15...后10」
-    // 会展示尾部 10 字符）。截断阈值与前缀等宽：≤15 原样（泄漏上限与截断保留量
-    // 等量），>15 一律截断——「短就安全」不成立，短串可能整条就是凭据
+    // 无法解析的畸形输入只保留前 15 个字符，避免把位于尾部的 query token 或整条凭据带进错误消息
     if (url.length > 15) {
       return `${url.slice(0, 15)}...`;
     }

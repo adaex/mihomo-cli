@@ -48,7 +48,7 @@ npm link
 
 ## 快速开始
 
-全新环境直接运行 `mihomo-cli`（不带参数）会显示状态与「开始使用」引导，缺哪步列哪步
+不带参数直接运行 `mihomo-cli`（或 `mh`）会显示命令帮助，不产生任何目录写入或网络请求；查看实时状态使用 `mihomo-cli status`
 
 ### 1. 下载内核
 
@@ -67,7 +67,7 @@ mihomo-cli sub add "https://your-subscription-url" "my-proxy"
 mihomo-cli sub add
 ```
 
-添加成功后会切换到新订阅。CLI 不会自动通过本机 Mixed 端口或 macOS 系统代理下载订阅，网络限制见[订阅下载的网络边界](#订阅下载的网络边界)
+添加成功后会切换到新订阅。当本机代理已在运行时，订阅下载会优先经本机 Mixed 端口拉取并在失败时自动回退直连，详细行为见[订阅下载的网络边界](#订阅下载的网络边界)
 
 ### 3. 安装并启动 Mixed 服务
 
@@ -160,17 +160,17 @@ mihomo-cli ui yacd     # YACD
 | `mihomo-cli ui [zash\|dash\|yacd] [-c]` | 打开在线 Web UI；`-c` 把控制器访问密钥复制到剪贴板，默认不动剪贴板 |
 | `mihomo-cli dir` | 显示数据目录位置 |
 | `mihomo-cli dir open [target]` | 打开目录：`root`、`subs`、`logs`、`data`、`runtime`、`kernel` |
-| `mihomo-cli reset [目标...] [--full] [-y]` | 重置受管数据；目标为 `subs`、`logs`、`data`、`runtime`、`settings`、`kernel`、`overwrites`、`service` |
+| `mihomo-cli reset [目标...] [--full] [-y]` | 重置受管数据；目标为 `subs`、`logs`、`data`、`runtime`、`settings`、`kernel`、`overwrite`、`service` |
 | `mihomo-cli doctor` | 检查内核、服务、端口、订阅、配置、连通性及版本；有异常项时退出码为 1 |
 | `mihomo-cli version` | 显示版本信息 |
-| `mihomo-cli help [命令]` | 显示帮助；也可用 `mihomo-cli <命令> -h` |
+| `mihomo-cli help [命令]` | 显示帮助（无参运行 `mihomo-cli` 等同于此）；也可用 `mihomo-cli <命令> -h` |
 
 ### 命令别名与快捷命令
 
 `mihomo-cli` 与 `mh` 等价。子命令组别名为：
 
-- `subscription` = `sub` / `subs` / `subscriptions`
-- `directory` = `dir` / `dirs` / `directories`
+- `subscription` = `sub`
+- `directory` = `dir`
 - `overwrite` = `ow`
 
 | 快捷命令 | 等效于 |
@@ -246,7 +246,7 @@ mihomo-cli reset --full   # 删除所有已登记的受管数据并卸载服务
 npm uninstall -g mihomo-cli
 ```
 
-`reset --full` 不保证清空整个数据目录：锁、停止计数、无法识别的近失文件和用户手工放入的其他文件可能保留。若还要删除这些残留与目录本身，默认安装下可在确认路径和内容后执行：
+`reset --full` 不保证清空整个数据目录：锁文件、无法识别的近失文件和用户手工放入的其他文件可能保留。若还要删除这些残留与目录本身，默认安装下可在确认路径和内容后执行：
 
 ```bash
 rm -rf ~/.mihomo-cli
@@ -374,9 +374,11 @@ GitHub API 绝不经过镜像。版本查询按以下方式出网：
 
 ### 订阅下载的网络边界
 
-订阅使用 Node HTTP 客户端下载，CLI 不会自动经本机 Mixed 端口或 macOS 系统代理转发，`kernel --proxy` 也不作用于订阅。订阅地址在只能代理出网的网络中可能无法添加或更新
+订阅使用 `curl` 下载：
+- 当本机 mihomo 代理正在运行且 Mixed 端口可达时，优先经本机 Mixed 端口拉取；若代理请求失败（如当前节点全部失效或订阅源拦截代理 IP），自动回退直连重试
+- 本机代理未运行时直接请求（若环境显式设置了非自指的外部 `http_proxy` / `https_proxy`，`curl` 仍会使用），不读取 macOS 全局系统代理，`kernel --proxy` 也不作用于订阅
 
-首次添加需要在能访问订阅地址的网络下完成，或换用可直连的订阅地址；已有可用 TUN 路由时，订阅下载会随系统路由转发。不要把「内核下载支持 `--proxy`」理解为订阅也有同名选项
+首次添加且本机无其他代理时，需要在能访问订阅地址的网络下完成，或换用可直连的订阅地址；不要把「内核下载支持 `--proxy`」理解为订阅也有同名选项
 
 ## 选项写法
 
@@ -404,7 +406,7 @@ mihomo-cli start --update-timeout=30000
 - **订阅更新失败回滚**：新配置写入后若订阅缓存写入失败，已有订阅恢复更新前内容，新增订阅删除本次半成品；回滚本身失败时会明确提示当前内容未确认
 - **`sub add` 失败回滚**：下载失败时移除本次新增的半成品订阅，不主动切换原活跃订阅
 - **损坏设置备份**：`settings.json` 解析失败或不是对象时，读取回退默认设置，并把原件备份为 `settings.json.bak`；只保留首份备份。备份用于手工修复，不会自动还原，后续设置写入可能重新生成 `settings.json`
-- **配置图资源保护**：循环引用与超过 200 层的嵌套在解析/合并时直接报错；`config` 的脱敏副本或 JSON 输出展开超过 100000 个节点时拒绝展示，该展示预算不限制订阅下载与 `start`
+- **配置图资源保护**：循环引用与超过 200 层的嵌套在解析或合并时直接报错，防止深链递归耗尽调用栈
 - **启动前内核校验**：`start` 和 `doctor` 使用已安装内核执行 `-t`。启动校验失败时保留现有 `runtime/config.yaml`，不会自动删除节点、分组或规则；`config` 只做预览，不做这项校验
 - **破坏性操作确认**：`sub remove` 使用完整名称精确匹配时视为明确意图，直接删除；模糊匹配及其他需要确认的操作，在非交互环境必须显式传 `-y`，否则报错且不执行删除
 - **重置前停止确认**：需要停止进程的重置会先确认进程已终止，失败则中止删除
@@ -413,7 +415,7 @@ mihomo-cli start --update-timeout=30000
 
 裸 `mihomo-cli reset` 删除订阅、日志、运行数据和运行时文件，会停止服务并关闭登录自启，但保留服务安装、内核、覆写文件、端口和密钥等其他设置
 
-`reset --full` 删除全部已登记目标并卸载服务，不等于清空整个目录。指定多个目标时顺序不影响结果；`reset overwrites` 删除识别到的覆写文件并恢复默认启用状态，`reset settings` 同时删除 `settings.json` 与其 `.bak` 备份
+`reset --full` 删除全部已登记目标并卸载服务，不等于清空整个目录。指定多个目标时顺序不影响结果；`reset overwrite`（或 `reset ow`）删除识别到的覆写文件并恢复默认启用状态，`reset settings` 同时删除 `settings.json` 与其 `.bak` 备份
 
 重置配置类目标不代表运行中的内核会立即使用新状态，后续仍需按场景执行 `start`
 
@@ -425,11 +427,9 @@ mihomo-cli start --update-timeout=30000
 ~/.mihomo-cli/
 ├── settings.json              # 订阅列表、当前订阅、覆写开关、端口和控制器密钥等
 ├── settings.json.bak          # 损坏设置的首份备份，存在时才有
+├── command.lock               # 写命令跨进程全局互斥锁
 ├── settings.lock              # 设置读改写的跨进程锁
 ├── subscription-cache.lock    # 订阅缓存读改写的跨进程锁
-├── subscription-commit.lock   # 订阅 YAML、缓存提交与失败回滚的跨进程锁
-├── service.lock               # 服务启停的跨进程锁
-├── service-stop-epoch         # 并发启停的停止计数
 ├── overwrite.yaml             # YAML 主覆写，可选
 ├── overwrite.*.yaml           # YAML 扩展覆写，也认 .yml
 ├── overwrite.js               # JS 主脚本，可选，也认 .mjs / .cjs
@@ -468,13 +468,12 @@ mihomo-cli start --update-timeout=30000
 
 ## 内置配置优化
 
-构建候选配置时，CLI 会先对订阅应用以下默认优化，再执行用户覆写；原始订阅文件不会被修改，覆写仍可覆盖优化结果
+构建候选配置时，CLI 会先对订阅应用以下纯本地轻量优化，再执行用户覆写；原始订阅文件不会被修改，覆写仍可覆盖优化结果
 
-- **中国域名 DNS 使用独立规则集**：常见的 `geosite:cn,private` / `geosite:private,cn` 策略改用上游完整 CN/private MRS，避免 `geosite-lite.dat` 的精简 CN 集合漏判。规则集每天更新并通过 `DIRECT` 下载，只改变 DNS 选路，不额外增加域名直连规则；混合其他 GeoSite 分类时保持原配置
-- **国内 DNS 去重**：列表全部属于阿里、腾讯的已知重复 DoH/DoT 写法时，收敛为 `https://223.5.5.5/dns-query` 和 `https://1.12.12.12/dns-query` 两路；含自定义地址的列表原样保留
+- **国内 DNS 去重**：列表全部属于阿里、腾讯的已知重复 DoH/DoT 写法时，按实际出现的服务商收敛为 `https://223.5.5.5/dns-query` 和/或 `https://1.12.12.12/dns-query`；含自定义地址的列表原样保留
 - **自动测速减少小幅跳动**：`url-test` 未设置 `tolerance` 时默认使用 `50`，已有显式数值不受影响
 
-内置 provider 名为 `mihomo-cli-cn` 和 `mihomo-cli-private`。订阅已经使用同名 provider 时，CLI 不覆盖其定义，也不替换对应的 GeoSite 策略
+若需要将 `geosite:cn,private` 替换为上游独立 `.mrs` 规则集，可按 [覆写配置详版](docs/overwrite.md#国内域名-dns-使用独立-mrs-规则集可选模板) 在覆写中显式配置
 
 ## Web UI
 

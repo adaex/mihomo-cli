@@ -170,3 +170,39 @@ setInterval(() => {}, 1000);
     }
   });
 });
+
+describe('update 的 npm install 子进程信号语义', () => {
+  it('慢 npm install 中只 SIGTERM CLI PID：及时退 143 且 npm 子进程被终止', async () => {
+    const { fixture, fakeBin, readyFile, env } = makeSignalFixture('mihomo-update-signal');
+    writeStubExecutable(
+      path.join(fakeBin, 'npm'),
+      `
+const fs = require('node:fs');
+if (process.argv[2] === 'view') {
+  process.stdout.write('99.99.999\\n');
+  process.exit(0);
+}
+if (process.argv[2] === 'install') {
+  fs.writeFileSync(process.env.${CHILD_READY_ENV}, String(process.pid));
+  setInterval(() => {}, 1000);
+}
+`,
+      process.execPath,
+    );
+
+    const { child, done } = spawnCli(['update'], fixture, { env });
+    let npmPid: number | undefined;
+    try {
+      npmPid = readReadyPid(readyFile);
+      assert.equal(child.kill('SIGTERM'), true);
+      const result = await withTimeout(done, 3000);
+      assert.equal(result.status, 143, result.stderr);
+      assert.equal(result.signal, null);
+      assertProcessDead(npmPid);
+    } finally {
+      forceKill(npmPid);
+      forceKill(child.pid);
+      fixture.cleanup();
+    }
+  });
+});

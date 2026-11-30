@@ -4,13 +4,13 @@ import { compareVersions } from 'compare-versions';
 import { assertKnownFlags, assertPositionalCount } from '../argv.js';
 import { colors } from '../colors.js';
 import { deriveRuntimeMode, getConfigInfo, getKernelVersion, hasKernel, probeKernelVersion } from '../config.js';
-import { DEFAULT_MIXED_PORT, VERSION } from '../constants.js';
+import { CONTROLLER_PORT, DEFAULT_MIXED_PORT, VERSION } from '../constants.js';
 import { CliError } from '../errors.js';
 import { formatDate, formatRelativeTime } from '../format.js';
 import { checkUpdate, hasGh, resolveReleaseQuery } from '../kernel.js';
 import { getServiceStatus } from '../launchctl.js';
 import { KERNEL_SELF_BACKUP_DIR, KERNEL_SELF_UPDATE_DIR, PATHS, USER_DATA_DIR } from '../paths.js';
-import { lsofListenPids, probeProxyConnectivity } from '../proxy-probe.js';
+import { isProxyPortListening, lsofListenPids, probeProxyConnectivity } from '../proxy-probe.js';
 import { getRunningState } from '../runtime.js';
 import { describeAbnormalExit } from '../service.js';
 import { getPorts, getPortsOrNull, getSubscriptionsWithCache, isValidSettingsContent, requireSubscriptionRawConfig } from '../settings.js';
@@ -40,11 +40,6 @@ interface Check {
   fix?: string;
   /** 失败详情（如内核原文与本次生效的覆写清单）。行自带缩进，原样打印即挂在该项之下 */
   notes?: string[];
-}
-
-/** 端口是否有进程在监听（lsof；查不到/无 lsof 都按「未监听」处理，不夸大也不吓人） */
-function isPortListening(port: number): boolean {
-  return (lsofListenPids(port)?.length ?? 0) > 0;
 }
 
 async function collectChecks(): Promise<Check[]> {
@@ -199,25 +194,51 @@ async function collectChecks(): Promise<Check[]> {
   // probeProxyConnectivity 全 try/catch 永不 reject（与上方 npm promise 的防御同构），
   // 提前发起无 unhandled rejection 风险；体检内只在此处 await 一次，不会重复发请求
   const connectivityPromise = earlyState.running && info?.mixedPort ? probeProxyConnectivity(info.mixedPort) : null;
-  let mixedPortDefault = DEFAULT_MIXED_PORT;
+  let configuredPorts = { mixed: DEFAULT_MIXED_PORT, controller: CONTROLLER_PORT };
   try {
-    const ports = getPorts();
-    mixedPortDefault = ports.mixed;
+    configuredPorts = getPorts();
   } catch (e) {
     push('端口配置', 'fail', (e as Error).message, '修正 settings.json 的 ports（1-65535 整数，mixed 与 controller 不能相同）');
   }
-  const mixedPort = info?.mixedPort ?? mixedPortDefault;
-  if (earlyState.running) {
-    if (isPortListening(mixedPort)) {
-      push('端口', 'ok', `${mixedPort} 正在监听`);
-    } else {
-      push('端口', 'fail', `内核在跑但 ${mixedPort} 未监听`, 'mihomo-cli logs 0 查看原因');
+  const mixedPort = earlyState.running ? (info?.mixedPort ?? configuredPorts.mixed) : configuredPorts.mixed;
+  const controllerPort = earlyState.running ? (info?.controllerPort ?? configuredPorts.controller) : configuredPorts.controller;
+
+  const checkEndpointPort = async (name: string, portKey: 'mixed' | 'controller', port: number): Promise<void> => {
+    const listenerPids = lsofListenPids(port);
+    if (earlyState.running) {
+      if (listenerPids && listenerPids.length > 0) {
+        if (earlyState.pid !== null && !listenerPids.includes(earlyState.pid)) {
+          push(
+            name,
+            'fail',
+            `${port} 被其他进程占用（PID ${listenerPids.join(', ')}），非当前内核（PID ${earlyState.pid}）`,
+            `lsof -nP -iTCP:${port} 查看占用者，或在 settings.json 配置 ports.${portKey}`,
+          );
+        } else {
+          push(name, 'ok', `${port} 正在监听`);
+        }
+        return;
+      }
+      // macOS 非 root 用户的 lsof 看不到 root 属主进程（TUN 内核）的监听 socket：
+      // TUN 运行时回退回环 TCP 探活，避免对正常运行的 TUN 误报未监听
+      if (earlyState.kind === 'tun' && (await isProxyPortListening('127.0.0.1', port))) {
+        push(name, 'ok', `${port} 正在监听`);
+        return;
+      }
+      push(name, 'fail', `内核在跑但 ${port} 未监听`, 'mihomo-cli logs 0 查看原因');
+      return;
     }
-  } else if (isPortListening(mixedPort)) {
-    push('端口', 'warn', `${mixedPort} 被其他进程占用，start 会失败`, `lsof -nP -iTCP:${mixedPort} 查看占用者`);
-  } else {
-    push('端口', 'ok', `${mixedPort} 空闲`);
-  }
+
+    if ((listenerPids && listenerPids.length > 0) || (await isProxyPortListening('127.0.0.1', port))) {
+      const ownerNote = listenerPids && listenerPids.length > 0 ? `（PID ${listenerPids.join(', ')}）` : '';
+      push(name, 'warn', `${port} 被其他进程占用${ownerNote}，start 会失败`, `lsof -nP -iTCP:${port} 查看占用者，或在 settings.json 配置 ports.${portKey}`);
+    } else {
+      push(name, 'ok', `${port} 空闲`);
+    }
+  };
+
+  await checkEndpointPort('混合端口', 'mixed', mixedPort);
+  await checkEndpointPort('控制器端口', 'controller', controllerPort);
 
   // === 配置原生校验 ===
   if (active && hasKernel()) {

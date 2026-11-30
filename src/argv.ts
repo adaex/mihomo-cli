@@ -1,6 +1,6 @@
 import { DEFAULT_AUTO_UPDATE_TIMEOUT } from './constants.js';
 import { CliError } from './errors.js';
-import { collectFlagValues, matchValueFlagToken, START_RESTART_FLAGS, VALUE_FLAGS } from './flags.js';
+import { collectFlagValues, consumesNextToken, matchValueFlagToken, START_RESTART_FLAGS, VALUE_FLAGS } from './flags.js';
 
 /**
  * argv 解析：白名单校验、位置参数计数、带值选项取值、start 选项透传。
@@ -27,12 +27,17 @@ export function hasFlag(args: string[] | undefined, short: string, long?: string
 export function assertKnownFlags(args: string[] | undefined, known: readonly string[], command: string): void {
   if (!args) return;
   const knownSet = new Set(known);
-  for (const a of args) {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
     if (!a.startsWith('-')) continue;
-    if (knownSet.has(a)) continue;
+    const match = matchValueFlagToken(a);
+    if (knownSet.has(a)) {
+      // 白名单内的带值选项按统一规则消费下一个值 token（如 `-u -5` 的 `-5` 交由值解析器报数值错误）
+      if (match && consumesNextToken(match, args[i + 1])) i++;
+      continue;
+    }
     // 带值选项的非 exact 形式（`-n200` / `--lines=200`，含可选值选项的 `--mirror=x`）：
     // 判定收口在 matchValueFlagToken
-    const match = matchValueFlagToken(a);
     if (match && match.form !== 'exact' && knownSet.has(match.baseForm)) continue;
     // 白名单为空的命令（dir/stop 等不接受任何选项）不打「可用选项: 」——
     // 那会渲染成空列表，看着像是工具自己没填上。改说「该命令不接受任何选项」。
@@ -69,9 +74,10 @@ function positionalArgs(args: readonly string[], startIdx: number): string[] {
     const a = args[i];
     if (!a.startsWith('-')) {
       out.push(a);
-    } else if (VALUE_FLAGS.has(a) && i + 1 < args.length && !args[i + 1].startsWith('-')) {
-      i++;
+      continue;
     }
+    const match = matchValueFlagToken(a);
+    if (match && consumesNextToken(match, args[i + 1])) i++;
   }
   return out;
 }
@@ -140,10 +146,15 @@ export function extractStartOptions(args: string[] | undefined): string[] {
       continue;
     }
     const match = matchValueFlagToken(token);
-    if (!match?.spec.passthroughToRestart) continue;
+    if (!match) continue;
+    const takesNext = consumesNextToken(match, args[i + 1]);
+    if (!match.spec.passthroughToRestart) {
+      if (takesNext) i++;
+      continue;
+    }
     out.push(token);
-    // 仅 exact 形式的值在下一个 token；attached / 等号形式自包含，透传整个 token 即可
-    if (match.form === 'exact' && i + 1 < args.length) {
+    // 仅 exact 形式消费下一个值 token；attached / 等号形式自包含，透传整个 token 即可
+    if (takesNext) {
       out.push(args[++i]);
     }
   }

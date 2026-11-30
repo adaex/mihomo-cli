@@ -4,6 +4,7 @@ import path from 'node:path';
 import { CliError } from './errors.js';
 import { formatLocalTimestamp } from './format.js';
 import { DIRS, PATHS } from './paths.js';
+import { sanitizeTerminal } from './text.js';
 import type { LogList } from './types.js';
 
 /**
@@ -63,7 +64,7 @@ export function readLogTail(): string[] {
       .subarray(0, bytesRead)
       .toString('utf8')
       .split('\n')
-      .map(l => l.trimEnd())
+      .map(l => sanitizeTerminal(l).trimEnd())
       .filter(l => l.length > 0)
       .slice(-LOG_TAIL_LINES);
   } catch {

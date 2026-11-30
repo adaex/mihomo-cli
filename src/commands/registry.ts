@@ -33,30 +33,26 @@ export interface UsageLine {
 export interface Command {
   /** 主名(全称单数),用于展示与去重 */
   name: string;
-  /** 除主名外接受的其他 token(简写、复数、快捷别名、flag 形式) */
+  /** 除主名外接受的其他 token(简写、快捷别名、flag 形式) */
   aliases: string[];
   handler: Handler;
-  /**
-   * argv 改写:把顶层快捷命令映射为子命令形式再交给 handler。
-   * 如 `tun` → `['start','tun',...rest]`。默认恒等(handler 直接收原始 argv)。
-   */
+  /** argv 改写:把顶层快捷命令映射为子命令形式再交给 handler */
   rewrite?: (args: string[]) => string[];
+  /** 是否修改运行态或受管数据（为真时由入口包裹全局命令锁） */
+  mutates?: boolean | ((effectiveArgs: string[]) => boolean);
   /** 帮助分组;meta(help/version)不在分组清单中展示 */
   group: CommandGroup;
   /** 该命令在帮助中的用法行(单一真相源);空数组表示不单独列出(如快捷命令 tun) */
   usage: UsageLine[];
 }
 
-/**
- * 命令注册表:index.ts 的唯一分发来源,help 的命令清单也由此生成。
- * 新增命令只需在此加一条(name + aliases + handler + usage),路由与帮助自动生效。
- */
 const COMMANDS: Command[] = [
   // === 控制 ===
   {
     name: 'install',
     aliases: [],
     handler: cmdInstall,
+    mutates: true,
     group: 'control',
     usage: [{ signature: 'install', description: '安装服务（Mixed 模式的前置，只需一次）' }],
   },
@@ -64,6 +60,7 @@ const COMMANDS: Command[] = [
     name: 'start',
     aliases: ['restart'],
     handler: cmdStart,
+    mutates: true,
     group: 'control',
     usage: [{ signature: 'start [tun|mixed] [-s] [-u ms]', description: '启动代理并开启登录自启（默认 mixed；= 重启）' }],
   },
@@ -72,6 +69,7 @@ const COMMANDS: Command[] = [
     aliases: [],
     handler: cmdStart,
     rewrite: args => ['start', 'tun', ...args.slice(1)],
+    mutates: true,
     group: 'control',
     usage: [],
   },
@@ -79,6 +77,7 @@ const COMMANDS: Command[] = [
     name: 'stop',
     aliases: [],
     handler: cmdStop,
+    mutates: true,
     group: 'control',
     usage: [{ signature: 'stop', description: '停止代理并关闭登录自启' }],
   },
@@ -86,6 +85,7 @@ const COMMANDS: Command[] = [
     name: 'uninstall',
     aliases: [],
     handler: cmdUninstall,
+    mutates: true,
     group: 'control',
     usage: [{ signature: 'uninstall', description: '卸载服务' }],
   },
@@ -118,21 +118,22 @@ const COMMANDS: Command[] = [
   },
   // === 订阅 ===
   {
-    // 顶层快捷方式：`mihomo-cli use <name>` = `mihomo-cli subscription use <name>`（与 tun 同范式）
     name: 'use',
     aliases: [],
     handler: cmdSubscription,
     rewrite: args => ['subscription', 'use', ...args.slice(1)],
+    mutates: true,
     group: 'subscription',
     usage: [{ signature: 'use <name>', description: '切换订阅（subscription use 快捷方式，运行中自动重启）' }],
   },
   {
     name: 'subscription',
-    aliases: ['sub', 'subs', 'subscriptions'],
+    aliases: ['sub'],
     handler: cmdSubscription,
+    mutates: args => args.length > 1,
     group: 'subscription',
     usage: [
-      { signature: 'subscription', description: '列出所有订阅（别名 sub/subs）' },
+      { signature: 'subscription', description: '列出所有订阅（别名 sub）' },
       { signature: 'subscription use <name>', description: '切换当前订阅（运行中自动重启，重启时可用 -s/-u 等启动选项）' },
       { signature: 'subscription add [url] [name]', description: '添加订阅（无 url 时交互读取剪贴板）' },
       { signature: 'subscription update [name]', description: '更新订阅（无参更新所有）' },
@@ -151,6 +152,7 @@ const COMMANDS: Command[] = [
     name: 'overwrite',
     aliases: ['ow'],
     handler: cmdOverwrite,
+    mutates: args => args.length > 1,
     group: 'config',
     usage: [
       { signature: 'overwrite', description: '查看覆写状态（别名 ow）' },
@@ -159,7 +161,7 @@ const COMMANDS: Command[] = [
   },
   {
     name: 'directory',
-    aliases: ['dir', 'dirs', 'directories'],
+    aliases: ['dir'],
     handler: cmdDirectory,
     group: 'config',
     usage: [
@@ -172,6 +174,7 @@ const COMMANDS: Command[] = [
     name: 'kernel',
     aliases: [],
     handler: cmdKernel,
+    mutates: true,
     group: 'system',
     usage: [{ signature: 'kernel [--mirror [镜像]] [--proxy <端口|地址>]', description: '更新内核（按环境选择本机代理、gh 或直连）' }],
   },
@@ -179,6 +182,7 @@ const COMMANDS: Command[] = [
     name: 'update',
     aliases: [],
     handler: cmdUpdate,
+    mutates: true,
     group: 'system',
     usage: [{ signature: 'update', description: '更新 mihomo-cli（npm install -g）' }],
   },
@@ -186,6 +190,7 @@ const COMMANDS: Command[] = [
     name: 'reset',
     aliases: [],
     handler: cmdReset,
+    mutates: true,
     group: 'system',
     usage: [
       { signature: 'reset [目标...] [--full] [-y]', description: '重置: 留空保留设置/内核/覆写/服务，指定目标删对应项，--full 删全部受管目标，-y 跳过确认' },

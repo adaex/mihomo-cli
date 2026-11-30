@@ -9,23 +9,17 @@ import { getMihomoPids } from '../process-probe.js';
 import { cleanupAll, MANUAL_PKILL_HINT, printResidueWarning, warnResidueCleanup } from '../process-stop.js';
 import { stopService, uninstallService } from '../service.js';
 import { updateSettings } from '../settings.js';
-import { bumpStopEpoch } from '../stop-epoch.js';
 import type { CleanupResult, ResetTarget, Settings } from '../types.js';
 import { confirmOrThrow } from './shared.js';
 
-/**
- * 目标表只描述数据；服务操作与设置更新由 cmdReset 分阶段处理。
- * 导出供 help.spec 断言 reset 帮助行的「留空保留」清单与 preserveOnBare 集合一致——
- * 帮助行手抄曾漏「服务」漂移过一次，表是唯一真相
- */
 export const RESET_TARGETS: ResetTarget[] = [
-  { id: 'subs', aliases: ['sub', 'subs', 'subscription', 'subscriptions'], label: '订阅', paths: () => [DIRS.subscriptions], needsStop: true },
-  { id: 'logs', aliases: ['log', 'logs'], label: '日志', paths: () => [DIRS.logs], needsStop: true },
+  { id: 'subs', aliases: ['subs', 'sub'], label: '订阅', paths: () => [DIRS.subscriptions], needsStop: true },
+  { id: 'logs', aliases: ['logs', 'log'], label: '日志', paths: () => [DIRS.logs], needsStop: true },
   { id: 'data', aliases: ['data'], label: '运行数据', paths: () => [DIRS.data], needsStop: true },
   { id: 'runtime', aliases: ['runtime'], label: '运行时', paths: () => [DIRS.runtime], needsStop: true },
   {
-    id: 'overwrites',
-    aliases: ['overwrite', 'overwrites', 'ow'],
+    id: 'overwrite',
+    aliases: ['overwrite', 'ow'],
     label: '覆写',
     needsStop: false,
     preserveOnBare: true,
@@ -38,18 +32,14 @@ export const RESET_TARGETS: ResetTarget[] = [
         : [],
   },
   {
-    // 别名刻意不含 'config'：用户从 `mihomo-cli config` 命令得到的直觉是「运行配置」
-    // （那属于 runtime 目标），而这里删的是 settings（订阅列表/端口/密钥）——
-    // 静默对撞会让 reset config -y 删超预期的数据。未知目标报错 + 目标列表兜底
     id: 'settings',
-    aliases: ['setting', 'settings'],
+    aliases: ['settings'],
     label: '设置',
     needsStop: false,
     preserveOnBare: true,
-    // 损坏备份也包含订阅凭据，需要一起删除
     paths: () => [PATHS.settingsFile, `${PATHS.settingsFile}.bak`],
   },
-  { id: 'kernel', aliases: ['kernel', 'core'], label: '内核', paths: () => [DIRS.kernel], needsStop: true, preserveOnBare: true },
+  { id: 'kernel', aliases: ['kernel'], label: '内核', paths: () => [DIRS.kernel], needsStop: true, preserveOnBare: true },
   { id: 'service', aliases: ['service'], label: '服务', paths: () => [], needsStop: false, preserveOnBare: true },
 ];
 
@@ -68,8 +58,6 @@ function resolveResetTargets(names: string[]): ResetTarget[] {
 export async function cmdReset(args: string[]): Promise<void> {
   assertKnownFlags(args, ['--full', '--yes', '-y'], 'reset [目标...] [--full] [-y]');
   const names = args.slice(1).filter(a => !a.startsWith('-'));
-  // 目标与 --full 互斥：给具体目标再补 --full 的本意多半是「彻底删这个目标」，
-  // 静默放大成全量重置远超预期，矛盾输入显式报错
   if (names.length > 0 && args.includes('--full')) {
     throw new CliError('不能同时指定重置目标与 --full', {
       hint: [`只删指定目标: mihomo-cli reset ${names.join(' ')}`, '重置全部: mihomo-cli reset --full'],
@@ -88,14 +76,11 @@ export async function cmdReset(args: string[]): Promise<void> {
   };
   let serviceActive = readServiceActive();
 
-  if (targets.length === 1) {
-    if (serviceTargeted && !serviceActive) {
-      console.log('服务未安装，无需删除');
-      return;
-    }
+  if (targets.length === 1 && serviceTargeted && !serviceActive) {
+    console.log('服务未安装，无需删除');
+    return;
   }
 
-  // 确认前只读取状态和展示计划，不停止进程或删除数据
   if (ids.has('kernel') && getMihomoPids().length > 0) {
     console.log(colors.yellow('将停止正在运行的内核，删除后需重新下载才能启动'));
   }
@@ -105,8 +90,6 @@ export async function cmdReset(args: string[]): Promise<void> {
     console.log(colors.yellow('将停止服务并关闭登录自启（安装保留，mihomo-cli start 可重新启动）'));
   }
   console.log(`将删除: ${targets.map(t => t.label).join('、')}`);
-  // 「订阅」两个字传达不出删掉的是找不回的机场链接——裸 reset 的默认集就含它，
-  // 必须把不可恢复性挑明（数据保护段 README 有流程说明，确认瞬间用户只看得到这行）
   if (ids.has('subs')) {
     console.log(colors.yellow('订阅链接与本地配置将被删除且无法恢复，需重新从机场获取订阅地址'));
   }
@@ -122,19 +105,8 @@ export async function cmdReset(args: string[]): Promise<void> {
     return;
   }
 
-  // 服务状态在交互确认之后、停止/卸载判定之前重读：确认的等待期间，另一终端
-  // install+start 都可能把服务装上。按确认前快照判定 serviceActive=false 会既不停
-  // 也不卸载，直接删 config/kernel 目录——已 bootstrap 的服务不受下方
-  // bumpStopEpoch 的 epoch 防线保护（它只拦
-  // 「enable/bootstrap 之前」的并发 start），KeepAlive 会对着已删文件落入崩溃循环。
-  // 与 start.ts 的「快照 + 现值」双读同姿态（D2/D4 的并发防线精神）。
-  // 纯设置/覆写重置不读服务：状态既不参与删除判定，也不能让 launchctl 故障阻断它们
   serviceActive = readServiceActive();
 
-  // 服务路径的 cleanupAll 已在 stopService/uninstallService 内跑过（warn/throw 也已在
-  // 那一层统一渲染），结果直接透传——不再跑第二次：两次之间没有任何状态变化，第二遍只
-  // 多一次 pgrep 与死亡等待，root 脚本失败时还可能再要一次密码，并把同一 warn 打印成
-  // 两份互相矛盾的文案。无服务分支才需要在这里自己清理一次
   let cleanup: CleanupResult | null = null;
   if (serviceActive) {
     if (serviceTargeted) cleanup = await uninstallService();
@@ -149,24 +121,11 @@ export async function cmdReset(args: string[]): Promise<void> {
         hint: [MANUAL_PKILL_HINT],
       });
     }
-    // remaining 已空但收尾没走完：服务分支已由服务层打印，无服务分支在此补同一出口的渲染
     if (!serviceActive && cleanup.incomplete !== null) {
       warnResidueCleanup(cleanup, { mainOutcome: '重置继续执行', retryCommand: 'mihomo-cli stop' });
     }
-    // 与 cmdStop 的提前返回同族：serviceActive 为假时上面的 stopService/uninstallService
-    // 一个都没跑，没有 disable 可执行，但这里即将删掉 runtime/config.yaml 或 kernel/——
-    // 并发的慢速 start 若看不到变化，就会 bootstrap 一个内核已被删除的 plist，
-    // 落进 KeepAlive 每约 10s 拉起一次的崩溃循环。
-    //
-    // 无条件记录（哪怕本来什么都没在跑）：reset runtime 在零进程下同样删掉 config.yaml。
-    // 必须在上面的 remaining 抛错之后——失败的清理不该中止并发的 start。
-    // serviceActive 为真时会与 stopService/uninstallService 锁内的递增重复，无害：
-    // 判据只问值变没变
-    bumpStopEpoch();
   }
 
-  // 纯 `reset service`（needsStop=false）：卸载已完成，root 清理失败已在服务层拦过，这里只剩
-  // 用户态残留——与 cmdUninstall 同样黄字列出（不说「重置中止」，也不能无声通过）
   if (!needsStop && serviceTargeted && cleanup !== null && cleanup.remaining.length > 0) {
     printResidueWarning(cleanup.remaining);
   }
@@ -186,8 +145,7 @@ export async function cmdReset(args: string[]): Promise<void> {
     if (hadContent) deleted.add(target.id);
   }
 
-  // 最后统一处理设置；删除整个设置时绝不再写回，与用户给出目标的顺序无关
-  if (!ids.has('settings') && (ids.has('subs') || ids.has('overwrites'))) {
+  if (!ids.has('settings') && (ids.has('subs') || ids.has('overwrite'))) {
     updateSettings(settings => {
       const patch: Partial<Settings> = {};
       if (ids.has('subs') && (settings.subscriptions !== undefined || settings.active_subscription !== undefined)) {
@@ -195,9 +153,9 @@ export async function cmdReset(args: string[]): Promise<void> {
         patch.active_subscription = undefined;
         deleted.add('subs');
       }
-      if (ids.has('overwrites') && settings.overwrite_enabled !== undefined) {
+      if (ids.has('overwrite') && settings.overwrite_enabled !== undefined) {
         patch.overwrite_enabled = undefined;
-        deleted.add('overwrites');
+        deleted.add('overwrite');
       }
       return patch;
     });
@@ -206,11 +164,7 @@ export async function cmdReset(args: string[]): Promise<void> {
   const labels = targets.filter(t => deleted.has(t.id)).map(t => t.label);
   console.log(labels.length > 0 ? colors.green(`已重置: ${labels.join('、')}`) : '没有需要重置的内容');
 
-  // 近失文件（overwrite.yml / overwrite.ts / 大小写变体）不被 isOverwriteFilename 认、
-  // 不在删除集里——reset 后它们残留且每次命令继续刷「不会被加载」警告。
-  // 保守删除一贯有理（文件名近失不等于意图确定），但用户刚要求重置覆写，必须让他知道
-  // 还有几个疑似文件没动、在哪
-  if (ids.has('overwrites')) {
+  if (ids.has('overwrite')) {
     const typos = listTypoOverwriteFiles();
     if (typos.length > 0) {
       console.log(colors.yellow(`另有 ${typos.length} 个疑似覆写文件未被识别、保留未删: ${typos.join('、')}`));

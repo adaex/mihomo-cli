@@ -122,33 +122,15 @@ describe('互斥操作符与空键：合并层显式报错，不静默按分支�
   }
 });
 
-describe('已移除的操作符形态：显式报错给迁移指引，不当字面键静默落进配置', () => {
-  // ~（按 name 合并）与 <x>（尖括号转义）已随 DSL 裁剪移除。内核对未知顶层键宽容，
-  // 没有专属报错的话老写法会被当字面键静默写进运行配置——零反馈的语义消失
-  for (const key of ['~proxies', '~?proxy-groups', '~<weird>', '+~rules']) {
-    it(`"${key}" → 报已移除的操作符并指向 JS 脚本`, () => {
-      assert.throws(
-        () => mergeOnce({}, { [key]: [{ name: 'x' }] }),
-        e => e instanceof CliError && /已移除的操作符/.test(e.message) && /JS 覆写脚本/.test((e as CliError).hint.join('\n')),
-      );
-    });
-  }
-
-  for (const key of ['<rules>', '<+dns>', '+<+dns>']) {
-    it(`"${key}" → 报已移除的操作符`, () => {
+describe('不支持的操作符形态：显式报错，不当字面键静默落进配置', () => {
+  for (const key of ['~proxies', '~?proxy-groups', '~<weird>', '+~rules', '<rules>', '<+dns>', '+<+dns>', '~']) {
+    it(`"${key}" → 报不支持的操作符并指向合法操作符与 JS 脚本`, () => {
       assert.throws(
         () => mergeOnce({}, { [key]: ['x'] }),
-        e => e instanceof CliError && /已移除的操作符/.test(e.message),
+        e => e instanceof CliError && /不支持的操作符/.test(e.message) && /JS 覆写脚本/.test((e as CliError).hint.join('\n')),
       );
     });
   }
-
-  it('裸 ~ / ~? 同样被拦（不再走空键名分支）', () => {
-    assert.throws(
-      () => mergeOnce({}, { '~': 'x' }),
-      e => e instanceof CliError && /已移除的操作符/.test(e.message),
-    );
-  });
 });
 
 describe('applyOverwrite 单文件合并', () => {
@@ -499,12 +481,9 @@ describe('文件级操作符校验：诊断路径与合并路径看到同一份�
     }
   }
 
-  it('已移除的 ~ 操作符在 ow/status 即标为加载失败，不被列成生效文件', () => {
-    assertBrokenOnBothPaths('overwrite.tilde.yaml', '~dns: {}\n', /已移除的操作符/);
-  });
-
-  it('尖括号转义在文件加载阶段拦截', () => {
-    assertBrokenOnBothPaths('overwrite.angle.yaml', '<dns>: {}\n', /已移除的操作符/);
+  it('不支持的 ~ / 尖括号操作符在 ow/status 即标为加载失败，不被列成生效文件', () => {
+    assertBrokenOnBothPaths('overwrite.tilde.yaml', '~dns: {}\n', /不支持的操作符/);
+    assertBrokenOnBothPaths('overwrite.angle.yaml', '<dns>: {}\n', /不支持的操作符/);
   });
 
   it('__proto__ 键在加载阶段即判坏（含 __proto__! 形态），诊断与合并路径结论一致', () => {
@@ -833,13 +812,10 @@ describe('覆写文件 enabled 开关', () => {
         label: '覆写配置错误',
       },
       {
-        // 尖括号转义与 ~ 已删：文件级操作符校验提前到加载阶段后，这两种元数据键变体
-        // 不再是「加载时静默、合并时才报」——ow/status 的诊断旁路同样把文件标成加载失败，
-        // 不会列成生效文件
         keys: ['<enabled>', '~enabled'],
         fileName: 'overwrite.op.yaml',
         quoted: false,
-        messageRe: /已移除/,
+        messageRe: /不支持的操作符/,
         broken: 'overwrite.op.yaml',
       },
       {

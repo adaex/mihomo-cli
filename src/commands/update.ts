@@ -1,50 +1,19 @@
 import { execFile, spawn } from 'node:child_process';
-import net from 'node:net';
 import { promisify } from 'node:util';
 import { compareVersions } from 'compare-versions';
 import { assertKnownFlags, assertPositionalCount } from '../argv.js';
 import { colors } from '../colors.js';
 import { PKG_NAME, VERSION } from '../constants.js';
 import { CliError } from '../errors.js';
+import { trackChildProcess } from '../lifecycle.js';
 import { getClearedProxyEnv, parseProxyEndpoint } from '../proxy-env.js';
+import { isProxyPortListening } from '../proxy-probe.js';
 import { withSpinner } from '../spinner.js';
 
 const execFileAsync = promisify(execFile);
 
-/**
- * 纯决策：给 npm 子进程恢复哪些代理 env。
- * - 入口没清过自指 env（cleared 为 null）：{}——不替用户发明代理配置
- * - 清过但探活失败（端口没监听）：{}——D9 的死锁/死端口防护照旧，npm 直连
- * - 清过且端口活着（内核在跑）：原样恢复——update/doctor 全程不重启内核，无死锁
- * npm 读 .npmrc 的优先级高于 env，用户在 .npmrc 里显式配置的代理不被覆盖。
- */
 export function restoreProxyEnvForNpm(cleared: Record<string, string> | null, listening: boolean): Record<string, string> {
   return cleared !== null && listening ? cleared : {};
-}
-
-/** 探活超时：只探本机回环端口，正常毫秒级；500ms 封顶且失败按「不可用」（不拖慢 doctor） */
-const PROXY_PROBE_TIMEOUT_MS = 500;
-
-/**
- * TCP 探测本机代理端口是否在监听。0.0.0.0/:: 是 env 自指的合法写法（见 isLoopbackHost），
- * connect 语义在各平台不一，探测时归一到确定的回环地址。
- */
-export function isProxyPortListening(host: string, port: number): Promise<boolean> {
-  const targetHost = host === '0.0.0.0' ? '127.0.0.1' : host === '::' ? '::1' : host;
-  return new Promise(resolve => {
-    const socket = net.connect({ host: targetHost, port });
-    let settled = false;
-    const done = (ok: boolean): void => {
-      if (settled) return;
-      settled = true;
-      socket.destroy();
-      resolve(ok);
-    };
-    socket.setTimeout(PROXY_PROBE_TIMEOUT_MS);
-    socket.once('connect', () => done(true));
-    socket.once('timeout', () => done(false));
-    socket.once('error', () => done(false));
-  });
 }
 
 /**
@@ -131,8 +100,10 @@ export async function cmdUpdate(args: string[] = []): Promise<void> {
   const installEnv = await buildNpmSpawnEnv();
   await new Promise<void>((resolve, reject) => {
     const npm = spawn('npm', ['install', '-g', PKG_NAME], { stdio: 'inherit', env: installEnv });
+    const untrack = trackChildProcess(npm);
 
     npm.on('close', code => {
+      untrack();
       if (code === 0) {
         resolve();
       } else {
@@ -141,6 +112,7 @@ export async function cmdUpdate(args: string[] = []): Promise<void> {
     });
 
     npm.on('error', e => {
+      untrack();
       const perm = e.message.includes('EACCES') || e.message.includes('permission');
       reject(perm ? new CliError('权限不足（EACCES），请检查 npm 全局目录权限或使用 nvm 管理 Node') : new CliError(`执行失败: ${e.message}`));
     });

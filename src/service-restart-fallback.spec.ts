@@ -49,14 +49,12 @@ exit 0
 import fs from 'node:fs';
 import path from 'node:path';
 import { PATHS, ensureDirs } from ${JSON.stringify(moduleUrl('src/paths.ts'))};
-import { captureStopEpochBaseline } from ${JSON.stringify(moduleUrl('src/stop-epoch.ts'))};
 import { launchOrRestart } from ${JSON.stringify(moduleUrl('src/runtime.ts'))};
 
 ensureDirs();
 fs.mkdirSync(path.dirname(PATHS.userAgentPlist), { recursive: true });
 fs.writeFileSync(PATHS.userAgentPlist, 'stub');
 fs.writeFileSync(PATHS.settingsFile, JSON.stringify({ ports: { mixed: 0, controller: 0 } }));
-captureStopEpochBaseline();
 try {
   const pid = await launchOrRestart('mixed');
   console.log('RESULT:PID=' + pid);

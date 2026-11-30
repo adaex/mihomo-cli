@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
-import { type CliFixture, makeFixture, runCli } from '../test-support/cli.js';
+import { type CliFixture, makeFixture, runCli, spawnCli } from '../test-support/cli.js';
+import { killFakeKernel, spawnFakeKernel } from '../test-support/fake-kernel.js';
 import { writeStubExecutable } from '../test-support/stub-bin.js';
 import { shellQuote } from '../text.js';
 
@@ -269,5 +272,117 @@ describe('doctor：坏订阅名不击穿体检', () => {
     assert.ok(output.includes('体检完成'), `体检未跑完: ${output}`);
     assert.match(stdout, /订阅名称无效|订阅配置/, output);
     assert.notEqual(status, null);
+  });
+});
+
+describe('doctor：端口检查覆盖控制器端口，且运行态核对监听身份与 TUN 回环探活', () => {
+  it('未运行时控制器端口被其他进程占用：端口检查必须告警而非只看 Mixed 端口报绿', async () => {
+    const server = net.createServer();
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const occupiedPort = (server.address() as net.AddressInfo).port;
+    const freeServer = net.createServer();
+    await new Promise<void>(resolve => freeServer.listen(0, '127.0.0.1', resolve));
+    const freeMixedPort = (freeServer.address() as net.AddressInfo).port;
+    await new Promise<void>(resolve => freeServer.close(() => resolve()));
+
+    try {
+      fs.writeFileSync(
+        path.join(dataDir, 'settings.json'),
+        JSON.stringify({
+          subscriptions: [{ name: 'demo', url: 'https://example.com/sub?token=secret123' }],
+          active_subscription: 'demo',
+          ports: { mixed: freeMixedPort, controller: occupiedPort },
+        }),
+      );
+      const { done } = spawnCli(['doctor'], fixture, { env: { PATH: `${binDir}:${process.env.PATH}` } });
+      const { stdout, stderr } = await done;
+      const output = `${stdout}${stderr}`;
+      assert.ok(output.includes('体检完成'), output);
+      assert.match(stdout, new RegExp(`! .*${occupiedPort}.*占用`), `控制器端口占用必须告警: ${stdout}`);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it('Mixed 服务运行中但端口监听者是其他进程 PID：报 fail 指明非当前内核', () => {
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'mihomo-doctor-home-'));
+    try {
+      fs.mkdirSync(path.join(fakeHome, 'Library', 'LaunchAgents'), { recursive: true });
+      fs.writeFileSync(path.join(fakeHome, 'Library', 'LaunchAgents', `${fixture.label}.plist`), 'stub');
+      writeStubExecutable(
+        path.join(binDir, 'launchctl'),
+        ['if [ "$1" = "print" ]; then printf "\\tstate = running\\n\\tpid = 5474\\n"; exit 0; fi', 'exit 0'].join('\n'),
+        '/bin/sh',
+      );
+      writeStubExecutable(path.join(binDir, 'lsof'), 'echo 99999\nexit 0', '/bin/sh');
+
+      const { status, stdout, stderr } = runCli(['doctor'], fixture, {
+        timeout: 60_000,
+        env: { HOME: fakeHome, PATH: `${binDir}:${process.env.PATH}` },
+      });
+      const output = `${stdout || ''}${stderr || ''}`;
+      assert.ok(output.includes('体检完成'), output);
+      assert.equal(status, 1, `监听者 PID 不符应判异常退出 1: ${output}`);
+      assert.match(stdout, /✗ .*7890.*99999/, `应指明端口被其他进程占用: ${stdout}`);
+    } finally {
+      fs.rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  it('TUN 运行中（root 监听对非 root lsof 不可见）但回环 TCP 可连：判监听正常而非误报未监听', async () => {
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'mihomo-doctor-tun-home-'));
+    const mixedServer = net.createServer();
+    const ctrlServer = net.createServer();
+    await new Promise<void>(resolve => mixedServer.listen(0, '127.0.0.1', resolve));
+    await new Promise<void>(resolve => ctrlServer.listen(0, '127.0.0.1', resolve));
+    const mixedPort = (mixedServer.address() as net.AddressInfo).port;
+    const ctrlPort = (ctrlServer.address() as net.AddressInfo).port;
+
+    fs.mkdirSync(path.join(dataDir, 'runtime'), { recursive: true });
+    fs.mkdirSync(path.join(dataDir, 'data'), { recursive: true });
+    const configPath = path.join(dataDir, 'runtime', 'config.yaml');
+    fs.writeFileSync(configPath, `mixed-port: ${mixedPort}\nexternal-controller: 127.0.0.1:${ctrlPort}\ntun:\n  enable: true\n`);
+    fs.writeFileSync(
+      path.join(dataDir, 'settings.json'),
+      JSON.stringify({
+        subscriptions: [{ name: 'demo', url: 'https://example.com/sub?token=secret123' }],
+        active_subscription: 'demo',
+        ports: { mixed: mixedPort, controller: ctrlPort },
+      }),
+    );
+    writeStubExecutable(
+      path.join(dataDir, 'kernel', 'mihomo'),
+      [
+        '[ "$1" = "-v" ] && { echo "Mihomo Meta v1.19.13 darwin arm64"; exit 0; }',
+        '[ "$1" = "-t" ] && [ "$2" = "-d" ] && [ "$4" = "-f" ] && [ -s "$5" ] && exit 0',
+        '[ "$1" = "-d" ] && exec sleep 300',
+        'exit 7',
+      ].join('\n'),
+      '/bin/sh',
+    );
+    // 模拟 macOS 非 root 用户执行 lsof 看不到 root TUN 进程 socket（退 1 无输出）
+    writeStubExecutable(path.join(binDir, 'lsof'), 'exit 1', '/bin/sh');
+    writeStubExecutable(path.join(binDir, 'launchctl'), '[ "$1" = "print" ] && exit 113\nexit 0', '/bin/sh');
+
+    const fakePid = spawnFakeKernel({
+      binary: path.join(dataDir, 'kernel', 'mihomo'),
+      dataDir: path.join(dataDir, 'data'),
+      configFile: configPath,
+    });
+    fs.writeFileSync(path.join(dataDir, 'runtime', 'pid'), String(fakePid));
+
+    try {
+      const { done } = spawnCli(['doctor'], fixture, { env: { HOME: fakeHome, PATH: `${binDir}:${process.env.PATH}` } });
+      const { status, stdout, stderr } = await done;
+      const output = `${stdout}${stderr}`;
+      assert.ok(output.includes('体检完成'), output);
+      assert.equal(status, 0, `TUN 端口可连时不应误报未监听: ${output}`);
+      assert.doesNotMatch(stdout, /未监听/, stdout);
+    } finally {
+      killFakeKernel(fakePid);
+      await new Promise<void>(resolve => mixedServer.close(() => resolve()));
+      await new Promise<void>(resolve => ctrlServer.close(() => resolve()));
+      fs.rmSync(fakeHome, { recursive: true, force: true });
+    }
   });
 });

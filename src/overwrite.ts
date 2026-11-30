@@ -64,39 +64,20 @@ export function lockedKeysReferencedBy(rawKeys: readonly string[]): string[] {
 }
 
 /**
- * 校验解析结果：操作符修饰互斥、键名非空、已移除的操作符形态显式报错。
- * 互斥组合（`+rules+`）解析器不报错、静默按分支处理，用户无法预期结果——矛盾输入一律显式报错。
- * 裸 `+:` / `!:` 解析出空键名，不能产出空字符串顶层键（内核静默忽略，笔误零反馈）。
- * 已移除的 `~`/`~?`/`<x>`（mihomo 顶层键不含这些字符）不报错的话会被当字面键静默落进配置。
+ * 校验顶层覆写键：键名非空、操作符互斥且无非法操作符字符。
+ * 非法操作符必须显式报错，不能静默作为未知顶层键写进配置（内核不拒未知顶层键）。
  */
 function assertValidParsedKey(rawKey: string, parsed: ParsedOverrideKey): void {
-  if (/[~<>]/.test(rawKey)) {
-    throw new CliError(`覆写键 "${rawKey}" 用了已移除的操作符（~ / ~? / <key>）`, {
-      label: '覆写配置错误',
-      hint: ['按 name 合并数组元素改用 JS 覆写脚本（README「覆写配置」章节）；<key> 转义不再需要，直接写键名。'],
-    });
-  }
   if (parsed.key === '') {
     throw new CliError(`覆写键名不能为空: "${rawKey}"`, {
       label: '覆写配置错误',
       hint: ['操作符（!、+）必须修饰一个真实的键名，如 rules+、dns!。'],
     });
   }
-  // 剥完合法操作符后仍残留 `!`：解析顺序的漏网形态 `rules!+`（! 在末位 + 之前、没被识别），
-  // 不能静默当字面键 rules!，矛盾输入与互斥组合同族
-  if (parsed.key.includes('!')) {
-    throw new CliError(`覆写键 "${rawKey}" 的操作符位置矛盾`, {
+  if (/[~<>!+]/.test(parsed.key)) {
+    throw new CliError(`覆写键 "${rawKey}" 含不支持的操作符或操作符位置矛盾`, {
       label: '覆写配置错误',
-      hint: ['整体覆盖的 ! 只能写在键名末尾、且不能与其他操作符同用（key!）。', '想向数组追加请只用 key+。'],
-    });
-  }
-  // 残留 `+` 同族：parseOverrideKey 只剥一个前导/一个后缀 +，`++rules`（键变 +rules）、
-  // `rules++`（键变 rules+）这类笔误会静默落成字面顶层键——内核对未知键宽容，覆写
-  // 静默不生效；且 lockedKeysReferencedBy 归一后对不上规范键，`++secret` 还绕过锁定键告警
-  if (parsed.key.includes('+')) {
-    throw new CliError(`覆写键 "${rawKey}" 的操作符位置矛盾`, {
-      label: '覆写配置错误',
-      hint: ['数组前插/追加各只有一个 +（+key 或 key+），键名里不能含 +。'],
+      hint: ['仅支持单一顶层操作符：整体覆盖 key!、数组前插 +key、数组追加 key+；复杂变换请使用 JS 覆写脚本。'],
     });
   }
   const ops: string[] = [];
@@ -249,7 +230,7 @@ export function shortOverwriteName(name: string): string {
   return name.replace(OVERWRITE_EXTENSION_RE, '').replace(/^overwrite\.?/, '') || '主文件';
 }
 
-/** 覆写文件 = YAML 声明式覆写 + JS 脚本两类；reset overwrites 等消费点据此枚举删除 */
+/** 覆写文件 = YAML 声明式覆写 + JS 脚本两类；reset overwrite 等消费点据此枚举删除 */
 export function isOverwriteFilename(filename: string): boolean {
   return isYamlOverwriteFilename(filename) || isScriptOverwriteFilename(filename);
 }
@@ -276,7 +257,7 @@ function isOverwriteFilenameTypo(filename: string): boolean {
 
 /**
  * 数据目录里「形似覆写文件却不会被加载」的近失文件名（overwrite.yml、overwrite.ts、
- * 大小写变体）。加载时的警告与 reset overwrites 的残留提示共用这一个出口
+ * 大小写变体）。加载时的警告与 reset overwrite 的残留提示共用这一个出口
  */
 export function listTypoOverwriteFiles(): string[] {
   try {

@@ -128,6 +128,14 @@ describe('选项白名单只接受当前支持的写法', () => {
     assert.doesNotThrow(() => assertKnownFlags(['-n200'], ['-n', '--lines'], 'logs'));
     assert.throws(() => assertKnownFlags(['-u30000'], ['-n', '--lines'], 'logs'), CliError);
   });
+  it('空格分隔的负数作为必填带值选项的值时，白名单放行交由 parseIntArg 报数值错误', () => {
+    const argv = ['start', '-u', '-5'];
+    assert.doesNotThrow(() => assertKnownFlags(argv, ['-u', '--update-timeout'], 'start'));
+    assert.throws(
+      () => parseIntArg(argv, '-u', '--update-timeout', 10000),
+      (e: unknown) => e instanceof CliError && /需要正整数/.test(e.message),
+    );
+  });
   it('单横线多字符（-name）报错附「名称不能以 - 开头」引导；单字符短选项与带值形态不附', () => {
     const catchErr = (fn: () => void): CliError => {
       try {

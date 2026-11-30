@@ -5,9 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
 import { recordClearedProxyEnv } from '../proxy-env.js';
+import { isProxyPortListening } from '../proxy-probe.js';
 import { makeFixture, runCli } from '../test-support/cli.js';
 import { parseEnvDump, writeStubExecutable } from '../test-support/stub-bin.js';
-import { getLatestNpmVersion, isProxyPortListening, resolveUpdateAction, restoreProxyEnvForNpm } from './update.js';
+import { getLatestNpmVersion, resolveUpdateAction, restoreProxyEnvForNpm } from './update.js';
 
 after(() => {
   recordClearedProxyEnv(null);

@@ -1,48 +1,12 @@
 import { colors } from '../colors.js';
-import { getKernelVersion, hasKernel } from '../config.js';
+import { getKernelVersion } from '../config.js';
 import { CLI_ALIASES, VERSION } from '../constants.js';
 import { CliError } from '../errors.js';
 import { displayWidth, padEndDisplay } from '../format.js';
-import { isServiceInstalled } from '../launchctl.js';
 import { USER_DATA_DIR } from '../paths.js';
-import { getSubscriptions } from '../settings.js';
 import { isRoot } from '../sudo.js';
 import { suggestSimilar } from '../suggest.js';
 import type { Command, CommandGroup, UsageLine } from './registry.js';
-
-/**
- * 无参运行时的短帮助。**上下文感知**：全新用户缺什么引导什么（内核 → 订阅 → 服务 → 启动），
- * 齐全后才显示常用命令。静态清单对老用户够用，但新用户照着敲 `start` 只会连撞三堵墙。
- */
-export function printShortHelp(): void {
-  console.log(`\n${colors.cyan(colors.bold(`mihomo-cli v${VERSION}`))}  (mihomo-cli help 查看完整帮助)\n`);
-
-  const steps: [string, string][] = [];
-  if (!hasKernel()) steps.push(['mihomo-cli kernel', '下载内核']);
-  if (getSubscriptions().length === 0) steps.push(['mihomo-cli sub add <url>', '添加订阅']);
-  // 只需要「装没装」：一次文件存在性检查即可，别为此跑整轮 launchctl 查询
-  // （print + print-disabled），那还会把帮助路径暴露在 launchctl 抛错面下
-  if (!isServiceInstalled()) steps.push(['mihomo-cli install', '安装服务（只需一次）']);
-
-  if (steps.length > 0) {
-    steps.push(['mihomo-cli start', '启动代理']);
-    const width = Math.max(...steps.map(([cmd]) => displayWidth(cmd)));
-    console.log('开始使用:');
-    steps.forEach(([cmd, desc], i) => {
-      console.log(`  ${i + 1}. ${colors.bold(padEndDisplay(cmd, width))}  ${colors.gray(`# ${desc}`)}`);
-    });
-    console.log('');
-    return;
-  }
-
-  console.log(
-    '常用命令:\n' +
-      `  ${colors.bold('start')} / ${colors.bold('stop')}         启动/停止代理\n` +
-      `  ${colors.bold('sub')} [use|update]     订阅管理\n` +
-      `  ${colors.bold('ow')} [on|off]          覆写配置\n` +
-      `  ${colors.bold('ui')} [zash|dash|yacd]  打开 Web UI\n`,
-  );
-}
 
 /** 分组展示顺序与标题(meta 组不在此,单列于末尾)。 */
 const GROUP_TITLES: [CommandGroup, string][] = [

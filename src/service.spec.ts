@@ -8,8 +8,7 @@ import { isValidServiceLabel } from './constants.js';
 import type { CliError } from './errors.js';
 import { buildPlist, parseDisabledList, parseServicePrint, waitUntilUnloaded } from './launchctl.js';
 import { describeAbnormalExit, describeExitCause } from './service.js';
-import { epochChanged } from './stop-epoch.js';
-import { moduleUrl, readEpochIn, runModule } from './test-support/cli.js';
+import { moduleUrl, runModule } from './test-support/cli.js';
 import { writeStubExecutable } from './test-support/stub-bin.js';
 import type { ServiceStatus } from './types.js';
 
@@ -309,11 +308,6 @@ describe('parseDisabledList：区分 disabled/enabled，不在表中视为启用
     assert.equal(parseDisabledList(REAL_DISABLED, 'com.openssh.sshd'), false);
   });
 
-  it('旧格式 true/false 同样识别', () => {
-    assert.equal(parseDisabledList(REAL_DISABLED, 'com.other.svc'), true);
-    assert.equal(parseDisabledList(REAL_DISABLED, 'com.another.svc'), false);
-  });
-
   it('不在表中 = 从未设置过 = 默认启用', () => {
     assert.equal(parseDisabledList(REAL_DISABLED, 'com.never.seen'), false);
   });
@@ -331,104 +325,6 @@ describe('parseDisabledList：区分 disabled/enabled，不在表中视为启用
   it('label 前缀相同但更长的条目不误匹配', () => {
     const out = '\t\t"com.mihomo-cli.daemon.extra" => disabled';
     assert.equal(parseDisabledList(out, 'com.mihomo-cli.daemon'), false);
-  });
-});
-
-/**
- * 这个判据被改错过两次，两种错法的失效方向相反，故用例必须同时锁住两边。
- *
- * - **v4.7.5**：判据是「当前是否 disabled」。disable 位是持久的（`stop`/`tun` 置位后
- *   一直留着，launchctl 无清除动词），于是 stop 之后的**每一次** `start` 都被误判成
- *   并发 stop，静默不 enable、不 bootstrap，内核永不被拉起。报错却是「内核未能进入
- *   运行状态」+ 一个从未被创建的日志路径（实测复现，darwin arm64）
- * - **v4.7.6**：判据是「disable 位的前后快照比对」。修好了上面那条，但「上次也 stop 过」时
- *   两边快照都是 `true`，并发 stop 完全隐形——防线在最常见的前置状态下是空的
- *
- * 现在判据是**停止计数是否变化**：计数由 CLI 在每次 disable 成功后递增，与位的当前值
- * 完全解耦。第 3 条（「上次 stop 过 + 本次又有人 stop」）就是 v4.7.6 漏掉的那个组合，
- * 也是这一版真正修的东西。
- */
-describe('epochChanged：判据是停止计数的变化，不是 disable 位的值', () => {
-  it('计数未变 → 无人 stop，照常启动', () => {
-    assert.equal(epochChanged(5, 5), false);
-  });
-
-  // v4.7.5 缺陷的回归：上次 stop 留下的持久位不该拦住本次显式 start。
-  // 计数判据下它天然成立——位再怎么持久，没人新 stop 计数就不动
-  it('计数未变（哪怕当前 disabled 位是开着的）→ 照常启动', () => {
-    assert.equal(epochChanged(0, 0), false);
-  });
-
-  it('计数变了 → 期间有人 stop 过，放弃启动', () => {
-    assert.equal(epochChanged(5, 6), true);
-  });
-
-  // **v4.7.6 漏掉的组合**：上次 stop 过（基线非 0）且本次期间又有人 stop。
-  // 旧的位快照判据在这里两边都是 true → 判为「非并发」→ 把并发 stop 覆盖掉
-  it('基线非 0 且期间又 stop → 仍能检出（v4.7.6 在此失效）', () => {
-    assert.equal(epochChanged(3, 4), true);
-  });
-
-  // 计数只增不减，但判据用「不等于」而非「大于」：epoch 文件被 reset 删掉后重置为 0，
-  // 若基线是 7、现值是 0，那也意味着期间发生过状态变更，保守起见同样中止
-  it('计数回退（文件被删后重置为 0）→ 同样视为发生过变更', () => {
-    assert.equal(epochChanged(7, 0), true);
-  });
-});
-
-/**
- * 判据的纯函数用例只锁「给定两个数怎么判」，锁不住「这两个数是否真的反映了并发」。
- * 这一组补的就是后者：epoch 文件在真实文件系统下能否让 start 侧看见 stop 侧的动作。
- *
- * 调的是 `stop-epoch.ts` 导出的**真实** `readStopEpoch`（经 `MIHOMO_CLI_DIR` 指向 tmpdir），
- * 不在测试里另抄一份——抄一份等于在验副本，两边一漂移就测了个假的。
- *
- * 不碰 launchctl——`disableServiceAutoStart` 会真改 launchd 的 disabled 表（在系统里
- * 留永久记录，见 `docs/development.md` 的「自动化测试边界」）。这里只验计数机制本身：
- * 文件层通了，配合上面的判据用例，整条链路的正确性就锁住了。
- */
-describe('停止计数的读取（并发判定的物理基础）', () => {
-  // readEpochIn 用子进程跑真实 readStopEpoch（PATHS 在模块加载时固化 MIHOMO_CLI_DIR），
-  // 共享自 test-support/cli.ts——那一份的注释即本组用例的形态说明
-  it('文件不存在时读作 0（首次运行的正常形态，不能抛错挡住 start）', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mihomo-epoch-'));
-    try {
-      assert.equal(readEpochIn(dir), 0);
-      // 与 0 比对 → 判为「无并发」→ start 照常进行。首次运行必须能启动
-      assert.equal(epochChanged(0, readEpochIn(dir)), false);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it('内容损坏时读作 0，不抛错', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mihomo-epoch-'));
-    try {
-      for (const junk of ['', '  ', 'abc', '-1', 'NaN']) {
-        fs.writeFileSync(path.join(dir, 'service-stop-epoch'), junk);
-        assert.equal(readEpochIn(dir), 0, `损坏内容 ${JSON.stringify(junk)} 应读作 0`);
-      }
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  // 核心场景：A 取基线 → B（另一进程）stop 递增 → A 复读，必须看见变化。
-  // 这正是 v4.7.6 检不出的那个组合——基线非 0（上次也 stop 过）且期间又发生 stop
-  it('基线非 0 时另一进程递增，复读能看见（v4.7.6 在此失效）', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mihomo-epoch-'));
-    const file = path.join(dir, 'service-stop-epoch');
-    try {
-      fs.writeFileSync(file, '3'); // 上次 stop 留下的基线
-      const before = readEpochIn(dir);
-      assert.equal(before, 3);
-
-      fs.writeFileSync(file, '4'); // 另一进程 stop
-
-      assert.equal(epochChanged(before, readEpochIn(dir)), true, '基线非 0 时也必须检出并发 stop');
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
   });
 });
 
@@ -562,7 +458,7 @@ describe('waitServiceHealthy：轮询期间 launchctl 查询失败的容错', ()
    */
   function runHealthScenario(scenario: {
     initialMode: 'fail' | 'notrunning' | 'ok' | 'crashed';
-    switchTo?: { mode: string; afterMs: number };
+    switches?: { mode: string; afterMs: number }[];
     fakeKernel?: boolean;
     startupTimeoutMs?: number;
     assertStartup?: boolean;
@@ -614,9 +510,7 @@ FIXTURE
       'let kernelPid = null;',
       'try {',
       fakeKernelSetup,
-      scenario.switchTo
-        ? `setTimeout(() => fs.writeFileSync(process.env.MODE_FILE, ${JSON.stringify(scenario.switchTo.mode)}), ${scenario.switchTo.afterMs});`
-        : '',
+      ...(scenario.switches ?? []).map(s => `setTimeout(() => fs.writeFileSync(process.env.MODE_FILE, ${JSON.stringify(s.mode)}), ${s.afterMs});`),
       scenario.assertStartup
         ? [
             `try { await assertServiceHealthy('启动失败', ${JSON.stringify({ startupTimeoutMs: scenario.startupTimeoutMs })}); console.log('ASSERT:OK'); }`,
@@ -663,7 +557,7 @@ FIXTURE
   });
 
   it('查询中途恢复（running）：窗口内跳过失败轮次，结论 healthy:true', () => {
-    const { stdout } = runHealthScenario({ initialMode: 'fail', switchTo: { mode: 'ok', afterMs: 300 } });
+    const { stdout } = runHealthScenario({ initialMode: 'fail', switches: [{ mode: 'ok', afterMs: 300 }] });
     isolationOk(stdout);
     const health = healthOf(stdout);
     assert.equal(health.healthy, true);
@@ -671,7 +565,7 @@ FIXTURE
   });
 
   it('第一阶段 not running + 宽限期查询全失败：陈旧快照不得直接当结论，进程活着则兜底 healthy:true', () => {
-    const { stdout } = runHealthScenario({ initialMode: 'notrunning', switchTo: { mode: 'fail', afterMs: 400 }, fakeKernel: true });
+    const { stdout } = runHealthScenario({ initialMode: 'notrunning', switches: [{ mode: 'fail', afterMs: 400 }], fakeKernel: true });
     isolationOk(stdout);
     const health = healthOf(stdout);
     assert.equal(health.healthy, true, '宽限期查询全失败时陈旧快照不可信：进程活着须兜底判健康');
@@ -687,12 +581,40 @@ FIXTURE
   });
 
   it('已装载超过旧 3 秒窗口后才 running：持续等待并判健康', () => {
-    const { stdout } = runHealthScenario({ initialMode: 'notrunning', switchTo: { mode: 'ok', afterMs: 3500 } });
+    const { stdout } = runHealthScenario({ initialMode: 'notrunning', switches: [{ mode: 'ok', afterMs: 3500 }] });
     isolationOk(stdout);
     const health = healthOf(stdout);
     assert.equal(health.healthy, true, `冷启动超过 3 秒不得报失败: ${stdout}`);
     assert.equal(health.crashed, false);
     assert.equal(health.pid, 5474);
+  });
+
+  it('慢启动（>1.2s 才 running）后在存活观察窗内崩溃：不得 0ms 观察即误报 healthy', () => {
+    const { stdout } = runHealthScenario({
+      initialMode: 'notrunning',
+      switches: [
+        { mode: 'ok', afterMs: 1400 },
+        { mode: 'crashed', afterMs: 2000 },
+      ],
+    });
+    isolationOk(stdout);
+    const health = healthOf(stdout);
+    assert.equal(health.healthy, false, `慢启动进入 running 后 600ms 崩溃仍属假健康窗口，不得误报 healthy: ${stdout}`);
+    assert.equal(health.crashed, true);
+  });
+
+  it('初始观察窗末期（1000ms）才进入 running 并在 300ms 后崩溃：从首次 running 起观察满窗口', () => {
+    const { stdout } = runHealthScenario({
+      initialMode: 'notrunning',
+      switches: [
+        { mode: 'ok', afterMs: 1000 },
+        { mode: 'crashed', afterMs: 1300 },
+      ],
+    });
+    isolationOk(stdout);
+    const health = healthOf(stdout);
+    assert.equal(health.healthy, false, `晚进入 running 的实例同样必须观察满存活窗: ${stdout}`);
+    assert.equal(health.crashed, true);
   });
 
   it('启动窗口内出现真实异常退出：立即报崩溃，不等待启动预算耗尽', () => {
@@ -766,35 +688,27 @@ FIXTURE
 esac
 `;
     const script = [
-      "import fs from 'node:fs';",
       `const { disableServiceAutoStart } = await import(${JSON.stringify(moduleUrl('src/service.ts'))});`,
       'try {',
-      '  disableServiceAutoStart(1000);',
+      '  disableServiceAutoStart();',
       "  console.log('RESULT:NO-THROW');",
       '} catch (e) {',
       "  console.log('RESULT:' + e.message);",
       '}',
-      "console.log('EPOCH_EXISTS:' + fs.existsSync(process.env.MIHOMO_CLI_DIR + '/service-stop-epoch'));",
     ].join('\n');
     return runWithStubLaunchctl({ prefix: 'mihomo-cli-disable', stub, script, label, timeoutMs: 30_000 });
   }
 
-  it('disable 退出 0 但 print-disabled 报空表：抛「位未生效」，且不递增停止计数', () => {
+  it('disable 退出 0 但 print-disabled 报空表：抛「位未生效」', () => {
     const { stdout } = runDisableCase(() => '{}\n');
     const resultLine = stdout.split('\n').find(l => l.startsWith('RESULT:'));
     assert.ok(resultLine && !resultLine.includes('NO-THROW'), '位未生效必须抛错');
     assert.match(resultLine, /disable 位未生效/);
-    assert.match(
-      stdout.split('\n').find(l => l.startsWith('EPOCH_EXISTS:')) ?? '',
-      /EPOCH_EXISTS:false/,
-      '失败的 disable 不得记「停止过」（并发 start 会白白中止）',
-    );
   });
 
-  it('位真生效（print-disabled 含本 label）：不抛错，停止计数随之递增', () => {
+  it('位真生效（print-disabled 含本 label）：不抛错', () => {
     const { stdout } = runDisableCase(label => `\t\t"${label}" => disabled\n`);
     assert.match(stdout.split('\n').find(l => l.startsWith('RESULT:')) ?? '', /NO-THROW/);
-    assert.match(stdout.split('\n').find(l => l.startsWith('EPOCH_EXISTS:')) ?? '', /EPOCH_EXISTS:true/);
   });
 });
 

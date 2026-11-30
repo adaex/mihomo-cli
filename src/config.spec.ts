@@ -4,8 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
 
-import { CONFIG_GRAPH_MAX_EXPANDED_NODES } from './config-graph.js';
-
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mihomo-config-build-'));
 process.env.MIHOMO_CLI_DIR = tmpDir;
 const { assertConfigShape, buildConfig, buildKernelRejectHint, dumpYaml, parseConfigContent, validateConfigWithKernel } = await import('./config.js');
@@ -105,14 +103,13 @@ describe('assertConfigShape 形态校验（YAML 笔误转 CliError）', () => {
 });
 
 describe('配置构建保留用户的节点和分流语义', () => {
-  it('超过展示展开预算的合法共享 DAG 仍可构建供下载和 start 使用', () => {
-    // 只构造 O(log预算) 行；构建保留共享图，不经过 config 展示/JSON 的展开预算
-    const levels = Math.ceil(Math.log2(CONFIG_GRAPH_MAX_EXPANDED_NODES));
+  it('大型共享 DAG 保留共享关系正常构建，不被深度检查误伤', () => {
+    const levels = 20;
     const lines = ['level0: &level0 leaf'];
     for (let i = 1; i <= levels; i++) lines.push(`level${i}: &level${i} [*level${i - 1}, *level${i - 1}]`);
     lines.push(`root: *level${levels}`, '');
     const { config } = buildConfig(lines.join('\n'), 'mixed');
-    assert.equal(config.root, config[`level${levels}`], '构建应保留共享关系而非展开或拒绝大型合法图');
+    assert.equal(config.root, config[`level${levels}`], '构建应保留共享关系');
   });
 
   it('不去重节点、不级联删除分组或分流规则，交给内核决定合法性', () => {
@@ -181,10 +178,10 @@ describe('配置构建保留用户的节点和分流语义', () => {
     }
   });
 
-  // 负向对照：订阅侧的 __proto__（解析器 own property）不经合并赋值、原样透传，
-  // dumpYaml 不炸（实测）、内核按未知键忽略——拦的只是覆写侧的主动写键
-  it('订阅侧 __proto__ 原样透传，不影响构建与序列化', () => {
+  it('订阅侧 __proto__ 在解析出口剥除，不污染原型且不影响构建与序列化', () => {
     const { config } = buildConfig('__proto__:\n  evil: true\nlog-level: info\n', 'mixed');
+    assert.equal(Object.hasOwn(config, '__proto__'), false);
+    assert.equal(Object.getPrototypeOf(config), Object.prototype);
     assert.equal(config['log-level'], 'info');
     assert.doesNotThrow(() => dumpYaml(config));
   });

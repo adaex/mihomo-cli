@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 
-import { makeFixture, readEpochIn, runCli } from '../test-support/cli.js';
+import { makeFixture, runCli } from '../test-support/cli.js';
 import { writeStubExecutable } from '../test-support/stub-bin.js';
 
 function withFixture(check: (dataDir: string, run: (args: string[]) => SpawnSyncReturns<string>) => void): void {
@@ -125,30 +125,6 @@ describe('reset 的最终数据状态', () => {
       assert.notEqual(logs.status, 0);
       assert.ok(!logs.stdout.includes('无法恢复'), '与订阅无关的目标不该显示该警告');
     }));
-
-  /**
-   * 会破坏运行前提的 reset 必须记录「停止过」，纯配置类的不记录。
-   *
-   * 缺了前者：服务未装（本 fixture 即如此，label 是隔离的假 label）时 reset 不走
-   * stopService，没有 disable 可执行，却已经把 runtime/config.yaml 或 kernel/ 删掉——
-   * 并发的慢速 start 看不到变化，就会 bootstrap 一个内核已被删除的 plist，
-   * 落进 KeepAlive 每约 10s 拉起一次的崩溃循环。
-   */
-  it('删除运行前提的 reset 记录停止，纯配置的 reset 不记录', () =>
-    withFixture((dataDir, run) => {
-      // logs 的 needsStop 为真：清理游离内核后即将删文件
-      const beforeLogs = readEpochIn(dataDir);
-      const logs = run(['reset', 'logs', '-y']);
-      assert.equal(logs.status, 0, logs.stderr);
-      assert.equal(fs.existsSync(path.join(dataDir, 'logs', 'mihomo.log')), false);
-      assert.notEqual(readEpochIn(dataDir), beforeLogs, 'reset logs 会清进程并删文件，必须让并发的 start 看见');
-
-      // overwrites 的 needsStop 为假：只动配置文件，不该中止并发的 start
-      const beforeOw = readEpochIn(dataDir);
-      const ow = run(['reset', 'ow', '-y']);
-      assert.equal(ow.status, 0, ow.stderr);
-      assert.equal(readEpochIn(dataDir), beforeOw, 'reset ow 不碰运行前提，不该记录停止');
-    }));
 });
 
 describe('reset 目标解析的防呆', () => {
@@ -229,7 +205,7 @@ esac
 });
 
 describe('纯数据重置的服务探测', () => {
-  it('settings/overwrites 不调用 launchctl，服务故障也不会阻断删除', () => {
+  it('settings/overwrite 不调用 launchctl，服务故障也不会阻断删除', () => {
     const fixture = makeFixture('mihomo-reset-no-service');
     const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'mihomo-reset-no-service-home-'));
     const fakeBin = fs.mkdtempSync(path.join(os.tmpdir(), 'mihomo-reset-no-service-bin-'));
@@ -240,7 +216,7 @@ describe('纯数据重置的服务探测', () => {
       fs.writeFileSync(path.join(fixture.dataDir, 'settings.json'), '{"overwrite_enabled":false}\n');
       fs.writeFileSync(path.join(fixture.dataDir, 'overwrite.yaml'), 'log-level: debug\n');
       writeStubExecutable(path.join(fakeBin, 'launchctl'), `printf '%s\\n' "$1" >> '${calls}'\nexit 125`);
-      const result = runCli(['reset', 'settings', 'overwrites', '-y'], fixture, {
+      const result = runCli(['reset', 'settings', 'overwrite', '-y'], fixture, {
         env: { HOME: fakeHome, PATH: `${fakeBin}:${process.env.PATH}` },
       });
       assert.equal(result.status, 0, result.stderr);

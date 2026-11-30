@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { CONFIG_GRAPH_MAX_EXPANDED_NODES } from './config-graph.js';
 import { CliError } from './errors.js';
 import { redactConfigSecrets } from './redact.js';
 
@@ -94,18 +93,6 @@ describe('redactConfigSecrets：配置凭据脱敏', () => {
     assert.equal(shared.password, 'x');
   });
 
-  it('共享 DAG 的展开成本超预算时快速报错，不实际指数展开', () => {
-    // 只构造 O(log预算) 个真实数组；每个数组共享前一个两次。
-    // 预检必须只访问真实节点，并用缓存成本在实际复制前发现超预算。
-    const levels = Math.ceil(Math.log2(CONFIG_GRAPH_MAX_EXPANDED_NODES));
-    let shared: unknown = 'leaf';
-    for (let i = 0; i < levels; i++) shared = [shared, shared];
-    assert.throws(
-      () => redactConfigSecrets(shared),
-      (e: unknown) => e instanceof CliError && /节点数超过/.test((e as Error).message),
-    );
-  });
-
   it('无循环的超深对象也有深度上界，不依赖调用栈耗尽报错', () => {
     let input: Record<string, unknown> = { value: 'leaf' };
     for (let i = 0; i < 201; i++) input = { child: input };
@@ -127,20 +114,14 @@ describe('redactConfigSecrets：配置凭据脱敏', () => {
     );
   });
 
-  it('own __proto__ 键：副本保留键与内容，原型不被替换（可正常 dump）', () => {
-    // 回归：js-yaml 解析订阅里的顶层 `__proto__: {...}` 得到 own 键（不污染
-    // Object.prototype，但键真实存在）。旧实现 walk 里 out['__proto__'] = ...
-    // 命中原型 setter：键从副本静默丢失、副本原型被换成键内容，随后的 dumpYaml
-    // 抛「unacceptable kind of an object to dump」让 mihomo-cli config 按程序 bug 渲染
-    // （与覆写合并层的同族问题在展示路径的漏网）。JSON.parse 构造 own 键等价
+  it('own __proto__ 键：统一忽略剥除，原型不被替换且其余键照常脱敏', () => {
     const doc = JSON.parse('{"proxies":[{"name":"a","password":"x"}],"__proto__":{"evil":true}}');
     const { config } = redactConfigSecrets(doc);
     const out = config as Record<string, unknown>;
 
-    assert.equal(Object.hasOwn(out, '__proto__'), true, '键必须保留在副本里');
-    assert.equal(Object.getPrototypeOf(out), Object.prototype, '副本原型仍是 Object.prototype，没被键内容换掉');
-    assert.equal((out as { evil?: boolean }).evil, undefined, '键内容没有漏成实例属性');
-    assert.deepEqual(Object.getOwnPropertyDescriptor(out, '__proto__')?.value, { evil: true }, 'own 键内容原样保留，不走废弃的原型访问器');
-    assert.equal((out.proxies as [{ password: string }])[0].password, '***', '同文档其他键照常脱敏');
+    assert.equal(Object.hasOwn(out, '__proto__'), false);
+    assert.equal(Object.getPrototypeOf(out), Object.prototype);
+    assert.equal((out as { evil?: boolean }).evil, undefined);
+    assert.equal((out.proxies as [{ password: string }])[0].password, '***');
   });
 });

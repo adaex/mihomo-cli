@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 
 import { isSubscriptionStale, isValidHttpUrl, needsAutoUpdate, parseUserInfo, printUpdateResult, resolveSubscription, tryUpdateOne } from './subscription.js';
 import { makeFixture, moduleUrl, runModule } from './test-support/cli.js';
-import { pollUntil } from './test-support/poll.js';
-import { spawnEval } from './test-support/spawn-eval.js';
+import { writeStubExecutable } from './test-support/stub-bin.js';
 
 describe('parseUserInfo：只收有限非负数，其余按缺失处理', () => {
   it('正常头全字段解析', () => {
@@ -251,79 +251,90 @@ describe('downloadSubscription：缓存写失败的回滚与错误包装', () =>
   });
 });
 
-describe('downloadSubscription：跨进程提交互斥', () => {
-  it('另一进程持有提交锁时，已下载内容不会提前写入 YAML', async () => {
-    const fixture = makeFixture('mihomo-download-commit-lock');
-    const ready = path.join(fixture.dataDir, 'lock-ready');
-    const release = path.join(fixture.dataDir, 'lock-release');
-    const startDownload = path.join(fixture.dataDir, 'start-download');
-    const served = path.join(fixture.dataDir, 'served');
-    const portFile = path.join(fixture.dataDir, 'port');
-    const yamlPath = path.join(fixture.dataDir, 'subscriptions', 'probe.yaml');
-    const env = { MIHOMO_CLI_DIR: fixture.dataDir };
-    const lockHolder = spawnEval(
+describe('downloadSubscription：运行中优先经本机代理拉取，失败自动回退直连', () => {
+  function runProxyDownloadScenario(proxyOk: boolean): { stdout: string } {
+    const fixture = makeFixture('mihomo-sub-proxy-');
+    const fakeBin = fs.mkdtempSync(path.join(os.tmpdir(), 'mihomo-sub-proxy-bin-'));
+    writeStubExecutable(
+      path.join(fakeBin, 'launchctl'),
       `
-import fs from 'node:fs';
-import { ensureDirs, PATHS, withFileLock } from ${JSON.stringify(moduleUrl('src/paths.ts'))};
-ensureDirs();
-withFileLock(PATHS.subscriptionCommitLock, () => {
-  fs.writeFileSync(${JSON.stringify(ready)}, '1');
-  while (!fs.existsSync(${JSON.stringify(release)})) {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-  }
-});
+if [ "$1" = "print" ]; then
+  printf '\\tstate = running\\n\\tpid = 4242\\n'
+  exit 0
+fi
+exit 0
 `,
-      { env },
     );
-    const downloader = spawnEval(
-      `
+    const script = `
 import fs from 'node:fs';
 import http from 'node:http';
-while (!fs.existsSync(${JSON.stringify(startDownload)})) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-}
-const server = http.createServer((req, res) => {
-  fs.writeFileSync(${JSON.stringify(served)}, '1');
-  res.end('proxies:\\n  - {name: n1, type: ss, server: 1.2.3.4, port: 8388, cipher: aes-256-gcm, password: x}\\n');
-});
-await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-fs.writeFileSync(${JSON.stringify(portFile)}, String(server.address().port));
-const { downloadSubscription } = await import(${JSON.stringify(moduleUrl('src/subscription.ts'))});
-try {
-  await downloadSubscription(\`http://127.0.0.1:\${server.address().port}/sub\`, 'probe');
-} finally {
-  server.close();
-}
-`,
-      { env, stdio: 'inherit' },
-    );
+import { ensureDirs, PATHS } from ${JSON.stringify(moduleUrl('src/paths.ts'))};
+import { downloadSubscription } from ${JSON.stringify(moduleUrl('src/subscription.ts'))};
 
+ensureDirs();
+let proxyHits = 0;
+let originHits = 0;
+const validSub = 'proxies:\\n  - {name: n1, type: ss, server: 1.2.3.4, port: 8388, cipher: aes-256-gcm, password: x}\\n';
+
+const proxyServer = http.createServer((_req, res) => {
+  proxyHits += 1;
+  if (${JSON.stringify(proxyOk)}) {
+    res.writeHead(200, { 'subscription-userinfo': 'upload=10; total=100' });
+    res.end(validSub);
+  } else {
+    res.writeHead(502, { 'content-type': 'text/plain' });
+    res.end('Bad Gateway');
+  }
+});
+const originServer = http.createServer((_req, res) => {
+  originHits += 1;
+  res.writeHead(200, { 'subscription-userinfo': 'upload=20; total=200' });
+  res.end(validSub);
+});
+await new Promise(r => proxyServer.listen(0, '127.0.0.1', r));
+await new Promise(r => originServer.listen(0, '127.0.0.1', r));
+const proxyPort = proxyServer.address().port;
+const originPort = originServer.address().port;
+
+fs.writeFileSync(PATHS.settingsFile, JSON.stringify({ ports: { mixed: proxyPort, controller: 19090 } }));
+try {
+  const summary = await downloadSubscription(\`http://127.0.0.1:\${originPort}/sub\`, 'probe');
+  const cache = JSON.parse(fs.readFileSync(PATHS.subscriptionsCacheFile, 'utf8'));
+  console.log('SUMMARY:' + JSON.stringify(summary));
+  console.log('HITS:' + proxyHits + ',' + originHits);
+  console.log('TOTAL:' + cache.probe.total);
+} finally {
+  proxyServer.close();
+  originServer.close();
+}
+`;
     try {
-      assert.ok(
-        pollUntil(() => fs.existsSync(ready), 10_000),
-        '提交锁必须已由另一进程持有',
-      );
-      fs.writeFileSync(startDownload, '1');
-      assert.ok(
-        pollUntil(() => fs.existsSync(portFile), 10_000),
-        '下载服务必须就绪',
-      );
-      assert.ok(
-        pollUntil(() => fs.existsSync(served), 5000),
-        '订阅响应必须已返回',
-      );
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
-      assert.equal(fs.existsSync(yamlPath), false, '提交锁未释放前不得写入订阅 YAML');
-      fs.writeFileSync(release, '1');
-      assert.equal(await downloader.done, 0, '锁释放后下载提交必须成功');
-      assert.equal(await lockHolder.done, 0);
-      assert.match(fs.readFileSync(yamlPath, 'utf8'), /name: n1/);
+      assert.ok(fixture.dataDir.startsWith(os.tmpdir()));
+      const r = runModule(script, fixture.dataDir, {
+        env: {
+          MIHOMO_CLI_DAEMON_LABEL: fixture.label,
+          PATH: `${fakeBin}:${process.env.PATH}`,
+        },
+        timeout: 30_000,
+      });
+      assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
+      return { stdout: r.stdout };
     } finally {
-      if (!fs.existsSync(release)) fs.writeFileSync(release, '1');
-      lockHolder.child.kill();
-      downloader.child.kill();
       fixture.cleanup();
+      fs.rmSync(fakeBin, { recursive: true, force: true });
     }
+  }
+
+  it('本机代理健康运行时优先经 Mixed 端口拉取订阅', () => {
+    const { stdout } = runProxyDownloadScenario(true);
+    assert.match(stdout, /HITS:1,0\b/, `应直接经本机代理完成下载而不走直连: ${stdout}`);
+    assert.match(stdout, /TOTAL:100\b/);
+  });
+
+  it('本机代理请求失败（如节点失效 502）时自动回退直连完成更新', () => {
+    const { stdout } = runProxyDownloadScenario(false);
+    assert.match(stdout, /HITS:1,1\b/, `代理失败后应自动回退直连重试: ${stdout}`);
+    assert.match(stdout, /TOTAL:200\b/);
   });
 });
 

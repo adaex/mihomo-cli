@@ -5,9 +5,10 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
 import { DIRS, PATHS, USER_DATA_DIR, withFileLock } from './paths.js';
-import { runModule } from './test-support/cli.js';
+import { moduleUrl, runModule } from './test-support/cli.js';
 import { pollUntil } from './test-support/poll.js';
 import { spawnEval } from './test-support/spawn-eval.js';
+import { writeStubExecutable } from './test-support/stub-bin.js';
 
 let tmpDir: string;
 /** 锁文件路径。withFileLock 收的就是锁本身（不再是被保护的数据文件 + 内部拼 .lock） */
@@ -246,15 +247,11 @@ describe('锁文件的存放位置', () => {
   it('锁常量命名约定成立（否则下面的枚举会空转、断言变成永真）', () => {
     assert.ok(
       lockEntries.length >= 3,
-      `应至少有 3 把以 Lock 结尾的锁常量（settings/subscriptionCache/service），实际 ${lockEntries.length} 个: ${lockEntries.map(([k]) => k).join(', ')}`,
+      `应至少有 3 把以 Lock 结尾的锁常量（command/settings/subscriptionCache），实际 ${lockEntries.length} 个: ${lockEntries.map(([k]) => k).join(', ')}`,
     );
   });
 
   it('所有锁文件都不在会被 rmrf 的目录下', () => {
-    // stop() 的 clearRuntime() 与 reset 的各 target 都会整体 rmrf 这些目录。
-    // 锁文件躺在里面的话，第三方进程删目录会连别人正持着的锁一起删掉，
-    // 下一个进程立刻拿到锁 → 两个进程同时进临界区（withFileLock 的 token
-    // 所有权校验挡不住：它防的是误删，不是「锁被连目录一起删」）。
     for (const [lockName, lockPath] of lockEntries) {
       for (const [dirName, dir] of wipedDirs) {
         assert.ok(
@@ -262,18 +259,6 @@ describe('锁文件的存放位置', () => {
           `${lockName} 不能放在 ${dirName}/ 下（${lockPath}）：该目录会被整体删除，锁会连带消失导致互斥失效`,
         );
       }
-    }
-  });
-
-  // 停止计数不是锁（命名刻意不带 Lock 后缀，否则会被上面的枚举当锁断言），
-  // 但**同样不能被 rmrf 带走**：文件消失即读作 0，于是「期间发生过 stop」这个事实丢失，
-  // 并发的 start 会把用户刚跑完的 stop 覆盖掉。故单独点名断言它的位置。
-  it('停止计数文件不在会被 rmrf 的目录下', () => {
-    for (const [dirName, dir] of wipedDirs) {
-      assert.ok(
-        !PATHS.serviceStopEpoch.startsWith(`${dir}${path.sep}`),
-        `serviceStopEpoch 不能放在 ${dirName}/ 下（${PATHS.serviceStopEpoch}）：被删后读作 0，并发 stop 的记录丢失`,
-      );
     }
   });
 
@@ -418,6 +403,35 @@ describe('cleanupStaleTmpFiles：崩溃残留清扫', () => {
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
   });
+
+  it('runSudoScript 崩溃遗留的临时提权脚本落入 cleanupStaleTmpFiles 按龄清扫', () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mihomo-sudo-tmpsweep-'));
+    const fakeBin = fs.mkdtempSync(path.join(os.tmpdir(), 'mihomo-sudo-bin-'));
+    try {
+      writeStubExecutable(path.join(fakeBin, 'sudo'), 'printf "%s" "$1" > "$MIHOMO_CLI_DIR/seen-script-path"\nexit 0\n');
+      const code = `
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { cleanupStaleTmpFiles } from ${JSON.stringify(moduleUrl('src/paths.ts'))};
+import { runSudoScript } from ${JSON.stringify(moduleUrl('src/sudo.ts'))};
+
+Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
+runSudoScript('#!/bin/bash\\nexit 0\\n', { action: '测试', file: 'launch-tun.sh' });
+const scriptPath = fs.readFileSync(process.env.MIHOMO_CLI_DIR + '/seen-script-path', 'utf8');
+// 模拟进程在 unlink 之前被 kill -9 留下的同名崩溃残留（超龄 2 小时）
+fs.writeFileSync(scriptPath, '#!/bin/bash\\nexit 0\\n', { mode: 0o700 });
+const oldT = new Date(Date.now() - 2 * 60 * 60 * 1000);
+fs.utimesSync(scriptPath, oldT, oldT);
+cleanupStaleTmpFiles();
+assert.equal(fs.existsSync(scriptPath), false, '超龄 sudo 临时脚本残留应被清扫: ' + scriptPath);
+`;
+      const r = runModule(code, dataDir, { env: { PATH: `${fakeBin}:${process.env.PATH}` }, timeout: 30_000 });
+      assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
+    } finally {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+      fs.rmSync(fakeBin, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('atomicWriteFileSync：mode 经 fchmod 落定，不受 umask 掩蔽', () => {
@@ -432,7 +446,7 @@ describe('atomicWriteFileSync：mode 经 fchmod 落定，不受 umask 掩蔽', (
       const code = `
 process.umask(0o077);
 const fs = await import('node:fs');
-const { atomicWriteFileSync } = await import(${JSON.stringify(path.resolve('src/paths.ts'))});
+const { atomicWriteFileSync } = await import(${JSON.stringify(moduleUrl('src/paths.ts'))});
 atomicWriteFileSync(${JSON.stringify(path.join(dataDir, 'plist-like'))}, 'x', { mode: 0o644 });
 atomicWriteFileSync(${JSON.stringify(path.join(dataDir, 'secret-like'))}, 'y');
 const mode = p => (fs.statSync(p).mode & 0o777).toString(8);
@@ -444,6 +458,99 @@ console.log('SECRET_MODE:' + mode(${JSON.stringify(path.join(dataDir, 'secret-li
       assert.match(r.stdout, /PLIST_MODE:644/, 'umask 077 下 0644 不得被掩蔽成 0600');
       assert.match(r.stdout, /SECRET_MODE:600/);
     } finally {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('withCommandLock：写命令全局互斥与死进程自动回收', () => {
+  const pathsMod = JSON.stringify(moduleUrl('src/paths.ts'));
+
+  function spawnCommandLockHolder(dataDir: string) {
+    const ready = path.join(dataDir, 'holder.ready');
+    const holder = spawnEval(
+      `import fs from 'node:fs';
+       import { withCommandLock } from ${pathsMod};
+       await withCommandLock(async () => {
+         fs.writeFileSync(${JSON.stringify(ready)}, '1');
+         await new Promise(r => setTimeout(r, 20_000));
+       });`,
+      { env: { MIHOMO_CLI_DIR: dataDir } },
+    );
+    assert.ok(
+      pollUntil(() => fs.existsSync(ready), 5_000),
+      '持锁子进程应就绪',
+    );
+    return holder;
+  }
+
+  it('同进程内可重入，外层结束后释放 command.lock', () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mihomo-cmdlock-reentrant-'));
+    try {
+      const code = `
+const assert = (await import('node:assert/strict')).default;
+const fs = await import('node:fs');
+const { PATHS, withCommandLock } = await import(${pathsMod});
+const out = await withCommandLock(async () => {
+  assert.equal(fs.existsSync(PATHS.commandLock), true);
+  const inner = await withCommandLock(async () => 'inner-ok');
+  assert.equal(fs.existsSync(PATHS.commandLock), true, '内层重入返回不应提前删锁');
+  return inner;
+});
+assert.equal(out, 'inner-ok');
+assert.equal(fs.existsSync(PATHS.commandLock), false, '外层结束后应释放锁');
+`;
+      const r = runModule(code, dataDir);
+      assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
+    } finally {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('持锁进程被 SIGKILL 后，后续写命令按 ESRCH 立即自动回收残留锁', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mihomo-cmdlock-dead-'));
+    let holder: ReturnType<typeof spawnCommandLockHolder> | undefined;
+    try {
+      holder = spawnCommandLockHolder(dataDir);
+      holder.child.kill('SIGKILL');
+      await holder.done;
+      assert.equal(fs.existsSync(path.join(dataDir, 'command.lock')), true, 'SIGKILL 后残留锁仍在');
+
+      const started = Date.now();
+      const r = runModule(
+        `const { withCommandLock } = await import(${pathsMod});
+         const v = await withCommandLock(async () => 'recovered');
+         console.log('OUT:' + v);`,
+        dataDir,
+      );
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /OUT:recovered/);
+      assert.ok(Date.now() - started < 2_000, '死进程残留锁应立即回收，无需等待超时');
+    } finally {
+      holder?.child.kill('SIGKILL');
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('另一活跃进程持锁未释放时，等待期满报「操作冲突」并指明持锁 PID', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mihomo-cmdlock-busy-'));
+    let holder: ReturnType<typeof spawnCommandLockHolder> | undefined;
+    try {
+      holder = spawnCommandLockHolder(dataDir);
+      const r = runModule(
+        `const { withCommandLock } = await import(${pathsMod});
+         try {
+           await withCommandLock(async () => {}, { waitMs: 150 });
+           process.exit(2);
+         } catch (e) {
+           console.log('ERR:' + e.label + ':' + e.message);
+         }`,
+        dataDir,
+      );
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, new RegExp(`ERR:操作冲突:另一 mihomo-cli 进程 \\(PID ${holder.child.pid}\\) 正在执行操作`));
+    } finally {
+      holder?.child.kill('SIGKILL');
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
   });

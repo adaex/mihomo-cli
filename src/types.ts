@@ -285,6 +285,7 @@ export interface LogList {
 
 export interface ConfigInfo extends ConfigSummary {
   mixedPort: number | null;
+  controllerPort: number | null;
   tun: boolean;
 }
 
@@ -401,7 +402,7 @@ export interface HttpResponse {
 }
 
 export interface HttpClient {
-  get(url: string, config?: { signal?: AbortSignal }): Promise<HttpResponse>;
+  get(url: string, config?: { signal?: AbortSignal; proxy?: string | null; timeout?: number }): Promise<HttpResponse>;
 }
 
 // === Update Result ===

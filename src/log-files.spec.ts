@@ -223,4 +223,10 @@ describe('readLogTail：stat 与 read 之间被并发截断时按实际字节数
     });
     assert.deepEqual(readLogTail(), ['hello']);
   });
+
+  it('剥除日志尾部行中的 ANSI 转义与回车覆盖控制符', t => {
+    fs.writeFileSync(PATHS.logFile, 'normal line\n\x1b[2J✗ bad\r✓ fake ok\n');
+    t.after(() => fs.rmSync(PATHS.logFile, { force: true }));
+    assert.deepEqual(readLogTail(), ['normal line', '✗ bad✓ fake ok']);
+  });
 });

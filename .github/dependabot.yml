@@ -1,7 +1,6 @@
 version: 2
 updates:
-  # 运行时依赖只有两个（js-yaml、compare-versions），devDeps 是构建与测试工具链。
-  # 每周检查够用；分组成一个 PR，避免每个 devDep 各开一条
+  # 运行时依赖（dependencies）单独开 PR 以便及时关注安全更新，构建与测试工具链合并为一组
   - package-ecosystem: npm
     directory: /
     schedule:

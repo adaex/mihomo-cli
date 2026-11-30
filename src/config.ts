@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 
 import * as yaml from 'js-yaml';
 import { assertConfigGraphSafe } from './config-graph.js';
-import { BASE_CONFIG, EFFECTIVELY_LOCKED_KEYS, isPlainObject, TUN_CONFIG, YAML_MAX_ALIASES } from './constants.js';
+import { BASE_CONFIG, EFFECTIVELY_LOCKED_KEYS, isPlainObject, isValidPortNumber, TUN_CONFIG, YAML_MAX_ALIASES } from './constants.js';
 import { CliError } from './errors.js';
 import {
   applyOverwrite,
@@ -26,10 +26,7 @@ function loadYamlSafe(content: string): unknown {
 }
 
 /**
- * 解析配置内容（订阅 YAML 或 JSON）为顶层映射。**只走 YAML 解析器，不设独立 JSON 分支**
- * （论证见 docs/decisions.md D6）：重复键 JSON 是 YAML 明确报错、JSON.parse 静默取最后
- * 一个值，回退 JSON 分支会把「坏数据」变成「静默接受」。
- * 只接受对象：标量/数组不是合法配置（`proxies` 等段都挂在顶层映射下）。
+ * 解析配置内容（订阅 YAML 或 JSON）为顶层映射（只走 YAML 解析器，D6）。
  */
 export function parseConfigContent(content: string, errorMsg?: string): Record<string, unknown> {
   const label = errorMsg || '内容';
@@ -41,16 +38,13 @@ export function parseConfigContent(content: string, errorMsg?: string): Record<s
   try {
     result = loadYamlSafe(content);
   } catch (e) {
-    // YAML 的报错含行列号，对定位笔误很有用，原样带出（首行即可，堆栈无意义）。
-    // CliError 而非裸 Error：config 命令直接消费本函数，裸 Error 会按「未预期错误」
-    // 渲染完整堆栈——预期错误（订阅内容坏）被当成程序 bug 呈现
     throw new CliError(`${label}格式错误，无法解析: ${firstLine((e as Error).message)}`, { label: '配置错误' });
   }
 
   if (!isPlainObject(result)) {
     throw new CliError(`${label}不是有效的配置对象（顶层需为映射，当前是${Array.isArray(result) ? '列表' : typeof result}）`, { label: '配置错误' });
   }
-  assertConfigGraphSafe(result, label);
+  assertConfigGraphSafe(result, label, { stripOwnProto: true });
   return result;
 }
 
@@ -66,47 +60,37 @@ export function dumpYaml(obj: unknown): string {
 }
 
 const DEFAULT_URL_TEST_TOLERANCE = 50;
-const DOMESTIC_DNS_SERVERS = ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query'];
-const REDUNDANT_DOMESTIC_DNS_SERVERS = new Set([
-  ...DOMESTIC_DNS_SERVERS,
-  'https://doh.pub/dns-query',
+const ALIDNS_PRIMARY = 'https://223.5.5.5/dns-query';
+const DNSPOD_PRIMARY = 'https://1.12.12.12/dns-query';
+const REDUNDANT_ALIDNS_SERVERS = new Set([
+  ALIDNS_PRIMARY,
   'https://dns.alidns.com/dns-query',
   'tls://223.5.5.5#skip-cert-verify=true',
-  'tls://dot.pub#skip-cert-verify=true',
   'tls://dns.alidns.com#skip-cert-verify=true',
 ]);
-const CN_PROVIDER_NAME = 'mihomo-cli-cn';
-const PRIVATE_PROVIDER_NAME = 'mihomo-cli-private';
-const CN_PRIVATE_RULE_SET_POLICY = `rule-set:${CN_PROVIDER_NAME},${PRIVATE_PROVIDER_NAME}`;
-const CN_PRIVATE_GEOSITE_POLICIES = ['geosite:private,cn', 'geosite:cn,private'];
-const RULE_PROVIDER_URL_BASE = 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite';
+const REDUNDANT_DNSPOD_SERVERS = new Set([DNSPOD_PRIMARY, 'https://doh.pub/dns-query', 'tls://dot.pub#skip-cert-verify=true']);
 
 /**
- * 只有两个已知国内服务商的 DoH/DoT 重复写法才收敛；混入任何自定义地址时整组保留，
- * 避免把用户刻意配置的协议、企业 DNS 或额外出口误判成冗余。
+ * 仅当列表全部属于阿里/腾讯的已知 DoH/DoT 写法、且存在同服务商重复项可缩减时才收敛；
+ * 按原列表实际出现的服务商保留对应主 DoH，混入自定义地址时整组保留。
  */
 function compactDomesticNameservers(value: unknown): unknown {
-  if (!Array.isArray(value) || value.length <= DOMESTIC_DNS_SERVERS.length) return value;
-  if (!value.every(item => typeof item === 'string' && REDUNDANT_DOMESTIC_DNS_SERVERS.has(item))) return value;
-  return [...DOMESTIC_DNS_SERVERS];
-}
-
-function createDomainRuleProvider(category: 'cn' | 'private'): Record<string, unknown> {
-  return {
-    type: 'http',
-    behavior: 'domain',
-    format: 'mrs',
-    proxy: 'DIRECT',
-    interval: 86400,
-    path: `./provider/rule-set/mihomo-cli-${category}.mrs`,
-    url: `${RULE_PROVIDER_URL_BASE}/${category}.mrs`,
-  };
+  if (!Array.isArray(value) || value.length === 0) return value;
+  let hasAli = false;
+  let hasDnspod = false;
+  for (const item of value) {
+    if (typeof item !== 'string') return value;
+    if (REDUNDANT_ALIDNS_SERVERS.has(item)) hasAli = true;
+    else if (REDUNDANT_DNSPOD_SERVERS.has(item)) hasDnspod = true;
+    else return value;
+  }
+  const compacted = [...(hasAli ? [ALIDNS_PRIMARY] : []), ...(hasDnspod ? [DNSPOD_PRIMARY] : [])];
+  return value.length > compacted.length ? compacted : value;
 }
 
 /**
- * 内置优化在用户覆写之前执行：默认补 50ms 测速容差，给只含已知重复项的国内 DNS 去重，
- * 并把常见的 CN/private GeoSite DNS 策略换成独立 MRS。只接管完全匹配的形态；
- * 混合其他 GeoSite 分类、自定义 DNS 或同名 provider 时保留订阅原语义。
+ * 订阅默认轻量优化（纯本地、无外部 CDN 注入）：
+ * 补齐未设 tolerance 的 url-test 测速容差（50ms），并收敛已知重复的国内 DNS 地址。
  */
 function applySubscriptionDefaults(config: Record<string, unknown>): void {
   const groups = config['proxy-groups'];
@@ -129,23 +113,6 @@ function applySubscriptionDefaults(config: Record<string, unknown>): void {
     const compacted = compactDomesticNameservers(value);
     if (compacted !== value) policy[key] = compacted;
   }
-
-  const geoPolicyKey = CN_PRIVATE_GEOSITE_POLICIES.find(key => Object.hasOwn(policy, key));
-  if (!geoPolicyKey || Object.hasOwn(policy, CN_PRIVATE_RULE_SET_POLICY)) return;
-  const rawProviders = config['rule-providers'];
-  if (rawProviders !== undefined && rawProviders !== null && !isPlainObject(rawProviders)) return;
-  const providers = isPlainObject(rawProviders) ? rawProviders : {};
-  if (Object.hasOwn(providers, CN_PROVIDER_NAME) || Object.hasOwn(providers, PRIVATE_PROVIDER_NAME)) return;
-
-  const nameservers = policy[geoPolicyKey];
-  delete policy[geoPolicyKey];
-  policy[CN_PRIVATE_RULE_SET_POLICY] = nameservers;
-  providers[CN_PROVIDER_NAME] = createDomainRuleProvider('cn');
-  providers[PRIVATE_PROVIDER_NAME] = createDomainRuleProvider('private');
-  config['rule-providers'] = providers;
-
-  // 首次下载规则集时不能反过来依赖尚未加载的 CN 数据或可用代理来解析下载域名
-  if (!Object.hasOwn(policy, '+.jsdelivr.net')) policy['+.jsdelivr.net'] = [...DOMESTIC_DNS_SERVERS];
 }
 
 /**
@@ -232,8 +199,6 @@ export function buildConfig(subRawContent: string, mode: RuntimeMode, scope?: Ov
   const settings = readSettings();
   const allFiles = isOverwriteEnabled(settings) ? loadOverwriteFile() : [];
   const overwriteFiles = selectActiveOverwriteFiles(allFiles, scope);
-  // 脚本执行需要 mode/scope 构造 ctx（订阅信息与运行模式），YAML 合并不用。
-  // warnings 只收真异常（脚本 ctx.warn、锁定键剥除、TUN 强制 DNS）
   const {
     config: withOverwrites,
     scriptWarnings,
@@ -486,10 +451,14 @@ export function getConfigInfo(): ConfigInfo | null {
     if (!cfg) return null;
 
     const tun = cfg.tun as Record<string, unknown> | undefined;
+    const rawController = typeof cfg['external-controller'] === 'string' ? cfg['external-controller'] : '';
+    const controllerPortMatch = rawController.match(/:(\d+)$/);
+    const parsedControllerPort = controllerPortMatch ? Number(controllerPortMatch[1]) : null;
 
     return {
       ...countConfigNodes(cfg),
-      mixedPort: (cfg['mixed-port'] as number) || null,
+      mixedPort: isValidPortNumber(cfg['mixed-port']) ? cfg['mixed-port'] : null,
+      controllerPort: isValidPortNumber(parsedControllerPort) ? parsedControllerPort : null,
       tun: tun ? !!tun.enable : false,
     };
   } catch {

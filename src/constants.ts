@@ -1,33 +1,30 @@
 import { createRequire } from 'node:module';
 import { CliError } from './errors.js';
 
-const require = createRequire(import.meta.url);
-const pkg = require('../package.json');
+interface BundledPackageMeta {
+  name: string;
+  version: string;
+  bin: Record<string, string>;
+  engines?: { node?: string };
+}
 
-/**
- * YAML 别名上限（防 billion-laughs 类 DoS）。config.ts 与 overwrite.ts 的两处
- * yaml.load 共用同一常量，改一处忘另一处会让两条解析路径的防护漂移。
- */
+declare const __BUNDLED_PKG__: BundledPackageMeta | undefined;
+
+const pkg: BundledPackageMeta =
+  typeof __BUNDLED_PKG__ !== 'undefined' ? __BUNDLED_PKG__ : (createRequire(import.meta.url)('../package.json') as BundledPackageMeta);
+
+/** YAML 别名上限（config.ts 与 overwrite.ts 共用） */
 export const YAML_MAX_ALIASES = 200;
 
-/** CLI 自身版本与包名（package.json 单一来源；http UA、version/update 命令共用） */
+/** CLI 自身版本与包名（package.json 单一来源） */
 export const VERSION: string = pkg.version;
 export const PKG_NAME: string = pkg.name;
 export const CLI_ALIASES = Object.keys(pkg.bin).filter(name => name !== PKG_NAME);
 
-/** package.json 的 `engines.node` 原文（入口守卫与 pretest 共用同一来源，均用 satisfies 判定） */
+/** package.json 的 `engines.node` 原文（入口守卫与 pretest 共用） */
 export const NODE_ENGINES: string | null = typeof pkg.engines?.node === 'string' ? pkg.engines.node : null;
 
-/**
- * 镜像的**单一真相源**：短别名 → 完整地址。`--mirror <别名>` 经 `MIRROR_ALIASES` 展开，
- * 帮助文案里的「可用镜像」由 `AVAILABLE_MIRRORS` 从本表派生。
- *
- * 展示清单 `AVAILABLE_MIRRORS` 也从本表派生，增删镜像只需改这里：
- * 漏改别名表是别名直接不认，漏改展示清单至多是帮助文案过期。
- *
- * `bare` 是不带子域的裸域，是裸 `--mirror`（不给值）时的默认选择；
- * 它不作为短别名（用户写 `--mirror gh-proxy.org` 走裸主机名补 https 的通路即可）。
- */
+/** 镜像单一真相源：短别名 → 完整地址，AVAILABLE_MIRRORS 由此派生 */
 export const MIRROR_HOST = 'gh-proxy.org';
 
 /** --mirror <短别名> 映射：cdn/v4/v6/axisnow → 完整镜像地址 */
@@ -146,40 +143,11 @@ export const LOCKED_CONFIG_KEYS = [
   'external-ui-name',
   'external-ui-url',
   'secret',
-  // 完整入站代理服务端（监听 + 认证 + 自带证书字段）：订阅借此可把本机变成开放代理，
-  // 比 redir/tproxy 严重得多，与「入站由 mixed/tun 托管」的产品边界直接冲突
   'tuic-server',
-  // 同族的另外两个入站服务端，只是形态是一行 URL 而非映射，更易被忽略：
-  // 上游 ParseSSURL/ParseVmessURL 直接把 URL 的 host 当 Listen，New() 再对
-  // `strings.Split(Listen, ",")` 逐个 bind——**不经过 genAddr**，故 allow-lan 与
-  // bind-address 都管不到它们（那两个只作用于 HTTP/Socks/Redir/TProxy/Mixed）。
-  // 即订阅里一行 `ss-config: ss://aes-128-gcm:pass@0.0.0.0:8388` 就是全网卡开放代理
   'ss-config',
   'vmess-config',
-  // 通用入站声明：`listeners` 每个元素自带 type + listen，一条
-  // `{type: socks, listen: 0.0.0.0, port: 18080}` 即在全网卡开出无鉴权 SOCKS 入站；
-  // `tunnels` 声明本地端口到目标地址的直通转发，同样自带监听地址。两者与上面三个
-  // 入站服务端满足完全相同的判据（订阅可指定监听地址、不经 genAddr、allow-lan 管不到），
-  // 只因在上游是 RawConfig 顶层字段而非 Inbound 结构体成员而容易被漏看。
-  // 需要额外入站的用户改由本机另起实例，不接受远端订阅投递
   'listeners',
   'tunnels',
-  // 局域网暴露与入站鉴权：实测链条（v1.19.30）：
-  // - `listener.genAddr(host, port, allowLan)` 在 allowLan 为真、bind-address 为默认
-  //   `"*"` 时返回 `":%d"`，即**全网卡监听**——订阅一行 `allow-lan: true` 就把 Mixed
-  //   端口挪出回环；bind-address 则直接指定监听地址
-  // - `authentication` 是这种情况下唯一的补偿防线，而 `skip-auth-prefixes` 能把它废掉：
-  //   `listener/http/server.go` 的 accept 循环里
-  //   `if inbound.SkipAuthRemoteAddr(conn.RemoteAddr()) { store = authStore.Nil }`，
-  //   `0.0.0.0/0` 命中所有来源，鉴权 store 被换成空实现
-  // 即远端订阅三行 YAML = 全网卡无鉴权开放代理。lan-allowed-ips/lan-disallowed-ips
-  // 同属这套来源准入判定，一并锁死；bind-address 单看无害（allow-lan 为假时 genAddr
-  // 根本不读它），锁它是为了消除「两个键配合才危险」这种要跨键推理的组合。
-  //
-  // allow-lan 恒为 false 由 config.ts 的 systemConfig 写入（**不在 BASE_CONFIG**，
-  // 理由同 mixed-port：锁定项是「恒定此值」，不是「用户没写时的默认」）。剥除来源盲，
-  // 故覆写也不能再给 Mixed 端口设 authentication——缓解是 allow-lan 已强制 false、
-  // Mixed 只在回环，残余威胁面是同机其他进程（见 CONCLUSIONS）
   'allow-lan',
   'bind-address',
   'authentication',
@@ -188,20 +156,11 @@ export const LOCKED_CONFIG_KEYS = [
   'lan-disallowed-ips',
 ] as const;
 
-/**
- * 剥除执行集：快照表 LOCKED_CONFIG_KEYS + 顶层 `tls` 段。tls 不是上游
- * `config.Inbound` 的结构体字段（故不进快照表，D5），但它是
- * external-controller-tls 证书/私钥的唯一来源、属控制面，剥除与告警对它一视同仁。
- * 这是「实际不会进入运行配置的键」的唯一清单：YAML 扫描、剥除循环、脚本快照探针
- * 与 config-inbound-snapshot.spec 全部派生自此——新增「表外但同剥除」的段只改这里
- */
+/** 实际剥除执行集：快照表 LOCKED_CONFIG_KEYS + 顶层 `tls` 段（D5） */
 export const EFFECTIVELY_LOCKED_KEYS: readonly string[] = [...LOCKED_CONFIG_KEYS, 'tls'];
 
+/** 用户未显式指定时的默认基础配置（锁定项由 config.ts 的 systemConfig 单独写入，不入本表） */
 export const BASE_CONFIG: Record<string, unknown> = {
-  // 注意：mixed-port、external-controller 与 allow-lan 不在此表——前两个来自
-  // settings.ports（getPorts），allow-lan 恒为 false，三者都由 config.ts 单独写入
-  // systemConfig，订阅/覆写恒不可改。本表的语义是「用户没写时的默认」（可被覆盖），
-  // 锁定项的语义是「恒定此值」，两者不能混在一张表里
   'unified-delay': true,
   'tcp-concurrent': true,
   'geo-auto-update': true,
@@ -210,12 +169,6 @@ export const BASE_CONFIG: Record<string, unknown> = {
   'log-level': 'warning',
   profile: {
     'store-selected': true,
-  },
-  'geox-url': {
-    geoip: 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip-lite.dat',
-    geosite: 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite-lite.dat',
-    mmdb: 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/country-lite.mmdb',
-    asn: 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/GeoLite2-ASN.mmdb',
   },
 };
 

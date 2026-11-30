@@ -1,4 +1,5 @@
 import { execFile, spawnSync } from 'node:child_process';
+import net from 'node:net';
 import { promisify } from 'node:util';
 
 import { buildCurlSpawnEnv } from './curl-spawn.js';
@@ -7,6 +8,29 @@ import { lastCurlErrorLine } from './text.js';
 import type { ProxyProbeResult } from './types.js';
 
 const execFileAsync = promisify(execFile);
+
+const PROXY_PORT_PROBE_TIMEOUT_MS = 500;
+
+/**
+ * TCP 探测本机端口是否在监听（0.0.0.0 / :: 归一到确定回环地址）。
+ */
+export function isProxyPortListening(host: string, port: number): Promise<boolean> {
+  const targetHost = host === '0.0.0.0' ? '127.0.0.1' : host === '::' ? '::1' : host;
+  return new Promise(resolve => {
+    const socket = net.connect({ host: targetHost, port });
+    let settled = false;
+    const done = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(PROXY_PORT_PROBE_TIMEOUT_MS);
+    socket.once('connect', () => done(true));
+    socket.once('timeout', () => done(false));
+    socket.once('error', () => done(false));
+  });
+}
 
 /**
  * lsof 查端口监听 pid（doctor 端口检查 / 热重载身份核对共用）：flags、超时单点维护。

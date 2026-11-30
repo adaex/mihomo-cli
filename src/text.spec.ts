@@ -19,9 +19,16 @@ describe('sanitizeTerminal', () => {
     assert.equal(sanitizeTerminal('a\tb\nc'), 'a\tb\nc');
   });
 
-  it('剥除 ANSI CSI 转义序列（清屏/光标移动）', () => {
+  it('剥除 ANSI CSI 转义序列（含私有参数前缀如 ?25l，不留残片）', () => {
     assert.equal(sanitizeTerminal('a\x1b[2Jb'), 'ab');
     assert.equal(sanitizeTerminal('a\x1b[1;31mred\x1b[0m'), 'ared');
+    assert.equal(sanitizeTerminal('a\x1b[?25lb\x1b[?1049hc'), 'abc');
+  });
+
+  it('剥除闭合 OSC 序列（如 OSC 52 剪贴板 / OSC 8 链接）与 DEL/C1 控制字符', () => {
+    assert.equal(sanitizeTerminal('a\x1b]52;c;ZXZpbA==\x07b'), 'ab');
+    assert.equal(sanitizeTerminal('a\x1b]8;;https://evil.example\x1b\\link\x1b]8;;\x1b\\b'), 'alinkb');
+    assert.equal(sanitizeTerminal('a\x7fb\x9bc'), 'abc');
   });
 
   it('剥除孤立的 ESC（不构成 CSI 序列的）', () => {

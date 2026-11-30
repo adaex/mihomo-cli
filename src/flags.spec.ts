@@ -84,6 +84,12 @@ describe('collectFlagValues：带值选项取值的唯一入口', () => {
     assert.deepEqual(collectFlagValues(['kernel', '--mirror', 'cdn', '--proxy', '7897', '-s'], ['--proxy']), [{ flag: '--proxy', value: '7897' }]);
     assert.deepEqual(collectFlagValues(['logs', '-u', '5000'], ['-n', '--lines']), []);
   });
+
+  it('前序其他必填带值选项吞掉的 token 不被当成后续选项重复命中', () => {
+    // `--proxy` 是必填带值选项，紧随其后的 `--mirror=v6` 被 `--proxy` 作为值吞掉，
+    // 查询 `--mirror` 时不得再把它当成独立选项解析出来
+    assert.deepEqual(collectFlagValues(['kernel', '--proxy', '--mirror=v6'], ['--mirror']), []);
+  });
 });
 
 describe('extractStartOptions：重启透传从登记表派生', () => {

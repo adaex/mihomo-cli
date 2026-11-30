@@ -44,6 +44,19 @@ describe('整页 help 的入口信息与快捷命令节', () => {
       assert.match(r.stdout, /restart\s+= start（start 本身即重启）/);
     });
   });
+  it('裸运行（无参数）直接输出完整帮助且零磁盘写入副作用', () => {
+    const root = makeFixture('mihomo-bare-help');
+    const nonExistentDir = path.join(root.dataDir, 'not-created-yet');
+    const fixture = { ...root, dataDir: nonExistentDir };
+    try {
+      const r = runCli([], fixture);
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /用法:/);
+      assert.equal(fs.existsSync(nonExistentDir), false, '裸敲无参命令不得隐式创建数据目录');
+    } finally {
+      root.cleanup();
+    }
+  });
 });
 
 describe('命令级帮助', () => {
@@ -53,8 +66,7 @@ describe('命令级帮助', () => {
       assert.equal(r.status, 0, r.stderr);
       assert.match(r.stdout, /mihomo-cli subscription/);
       assert.match(r.stdout, /subscription use <name>/);
-      assert.match(r.stdout, /别名: sub, subs, subscriptions/);
-      // 是单命令帮助，不是整页
+      assert.match(r.stdout, /别名: sub\b/);
       assert.ok(!r.stdout.includes('体检诊断'), '不应展开整页帮助');
     });
   });

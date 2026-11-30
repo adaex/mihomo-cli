@@ -107,6 +107,11 @@ export function matchValueFlagToken(token: string): ValueFlagTokenMatch | null {
   return null;
 }
 
+/** exact 形式的带值选项是否消费紧随其后的下一个 token（白名单、位置参数、取值、透传四处共用） */
+export function consumesNextToken(match: ValueFlagTokenMatch, nextToken: string | undefined): boolean {
+  return match.form === 'exact' && nextToken !== undefined && (match.spec.takesValue === 'required' || !nextToken.startsWith('-'));
+}
+
 /** `collectFlagValues` 的一次命中 */
 export interface FlagHit {
   /** 命中的基础形式（exact 即 token 本身） */
@@ -119,7 +124,7 @@ export interface FlagHit {
  * 按登记表语义收集某个带值选项（`forms` 取其任一形式即可定位登记条目）在 args 里的全部命中。
  * exact 形式的取值随 `takesValue`：`'required'` 无条件吞下一个 token（`-n -n` 里第二个 `-n`
  * 是第一个的值，不会被数成重复，漏写值照实诊断为值非法）；`'optional'` 只在下一 token 存在
- * 且不是 flag 时才吞。被吞掉的值 token 不再作为选项扫描。
+ * 且不是 flag 时才吞。前序其他带值选项吞掉的 token 同样被跳过，不再作为独立选项误命中。
  *
  * `parseIntArg` / `parseMirrorArg` / `parseProxyArg` 共用这一处取值，缺值、重复与值语义
  * 由调用方按各自措辞判定。
@@ -128,14 +133,15 @@ export function collectFlagValues(args: readonly string[], forms: readonly strin
   const hits: FlagHit[] = [];
   for (let i = 0; i < args.length; i++) {
     const match = matchValueFlagToken(args[i]);
-    if (!match || !forms.some(f => match.spec.forms.includes(f))) continue;
+    if (!match) continue;
+    const isTarget = forms.some(f => match.spec.forms.includes(f));
     if (match.form !== 'exact') {
-      hits.push({ flag: match.baseForm, value: match.inlineValue });
+      if (isTarget) hits.push({ flag: match.baseForm, value: match.inlineValue });
       continue;
     }
     const next = args[i + 1];
-    const takesNext = next !== undefined && (match.spec.takesValue === 'required' || !next.startsWith('-'));
-    hits.push({ flag: match.baseForm, value: takesNext ? next : null });
+    const takesNext = consumesNextToken(match, next);
+    if (isTarget) hits.push({ flag: match.baseForm, value: takesNext ? next : null });
     if (takesNext) i++;
   }
   return hits;

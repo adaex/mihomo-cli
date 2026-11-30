@@ -27,7 +27,7 @@ CI 使用 GitHub-hosted runner、npm CLI >= 11.5.1 与 `id-token: write`。Trust
 - [ ] 所有新增功能已在 README 或其链接的用户文档中说明；每类复杂行为只有一个详版，不在多处复制规则
 - [ ] 命令列表与 `src/commands/registry.ts` 实际注册一致
 - [ ] `CHANGELOG.md` 已有本次版本小节（由顶部 `## [Unreleased]` 改名，没有则新增），只写用户可见变化，每条 1–3 句
-- [ ] 若本轮改了 CONCLUSIONS 记录的结论或边界涉及的代码，同步更新该文档对应节
+- [ ] 若本轮改了 [架构决策与实测边界](decisions.md) 记录的决策、实测结论或边界涉及的代码，同步更新该文档对应节
 - [ ] 版本号定得对：序号 = registry 全部版本数 + 1（`npm view mihomo-cli versions --json` 数组长度 + 1），年.月 按发布当日日历
 - [ ] `git log vX.Y.Z(上一个)..main` 过一遍——**发布区间可能含上轮遗留的未发布提交**，CHANGELOG 要覆盖它们，不只是本次会话做的事
 - [ ] npm Trusted Publisher 绑定仍存在且允许 `npm publish`；GitHub 的 `publish.yml` 已合入 main

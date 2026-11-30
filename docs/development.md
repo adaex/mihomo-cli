@@ -8,7 +8,7 @@
 npm run typecheck && npm test && npm run check && npm run build
 ```
 
-- 不把裸 `npm run dev` 当验证命令：它会操作真实数据目录、查询真实服务，status 还会探测网络并加载用户覆写脚本的顶层代码。需要 smoke 时用 `makeFixture` / `runCli`，或显式隔离 `MIHOMO_CLI_DIR` 与 `MIHOMO_CLI_DAEMON_LABEL`
+- 不把裸 `npm run dev <命令>` 当验证命令：带子命令时会操作真实数据目录、查询真实服务，`status` 还会探测网络并加载用户覆写脚本的顶层代码。需要 smoke 时用 `makeFixture` / `runCli`，或显式隔离 `MIHOMO_CLI_DIR` 与 `MIHOMO_CLI_DAEMON_LABEL`
 - Biome 管格式与 import 排序；`npm run check` 的输出必须确认 `Checked N files` 且 N > 0，warn/info 也要逐条看，不能只看退出码。只需检查源码时可用 `npx biome check src/`
 - 验收命令不接管道收尾（`npm test | tail` 的退出码是 tail 的）：红会被吞成 0，要截断输出就重定向到文件再看
 - 删除或更名导出后全仓搜索（含测试内嵌脚本与 Markdown 示例）；typecheck 看不到字符串里的 import
@@ -17,7 +17,7 @@ npm run typecheck && npm test && npm run check && npm run build
 
 - 测试用 node:test + tsx，命名 `*.spec.ts`；验证行为与数据最终状态，不用实现清单断言代替
 - 端到端夹具统一收在 `src/test-support/`，不在各 spec 重抄 spawn 与 env：
-  - `cli.ts`：`makeFixture` / `runCli` / `readEpochIn` / `ENTRY`，模块级子进程 `runModule` / `moduleUrl`；CLI 夹具自带临时 `MIHOMO_CLI_DIR`、一次性 label、`NO_COLOR` 三件套
+  - `cli.ts`：`makeFixture` / `runCli` / `spawnCli` / `ENTRY`，模块级子进程 `runModule` / `moduleUrl`；CLI 夹具自带临时 `MIHOMO_CLI_DIR`、一次性 label、`NO_COLOR` 三件套
   - `fake-kernel.ts`：假内核落盘、起进程、等出现、判死、收尾；禁静态 import 模块加载期固化 DIR 的模块
   - `guard.ts`：守卫类 preload spawn 骨架，env 整体替换以表达「刻意不设 DIR」形态
   - `stub-bin.ts`：PATH 桩可执行文件原语（`writeStubExecutable`），`parseEnvDump` 把桩转储的 env 解析成键值，供断言子进程实际收到的 env
@@ -36,7 +36,7 @@ npm run typecheck && npm test && npm run check && npm run build
 
 ## 自动化测试边界
 
-哪些路径不进自动化及完整实测原因见 [CONCLUSIONS「只能手工验证的范围」](../CONCLUSIONS.md#只能手工验证的范围)；本节以测试方法纪律为主，条目可附一句支撑该纪律的最小理由，平台实测事实的全文归 CONCLUSIONS：
+哪些路径不进自动化及完整实测原因见 [架构决策与实测边界「只能手工验证的范围」](decisions.md#只能手工验证的范围)；本节以测试方法纪律为主：
 
 - 要驱动服务层的 launchctl 路径，用 PATH 前置的桩 launchctl，让代码走真实路径而不触碰真实 launchd；只用 bootstrap/bootout 的一次性 label 可临时验证有限行为，覆盖不了 stop 的全部语义
 - `doctor` 的常规用例用临时 `PATH` 中的 npm、gh 和 curl 桩隔离版本查询，不依赖公网。并行与超时用例单独控制桩的响应时机
@@ -50,9 +50,9 @@ npm run typecheck && npm test && npm run check && npm run build
 
 ## 文档归属
 
-- 一条事实只有一个归属，其余处链接：契约与模块职责 → architecture；跨模块架构决策与其拒绝的替代方案 → decisions；实测结论、已知风险与验证边界 → CONCLUSIONS（单模块、呈现层或工具链层面「不做」的评估也留这里，不进 decisions）；用户语法与示例 → README / overwrite.md；刻意推迟的重构 → todo
+- 一条事实只有一个归属，其余处链接：契约与模块职责 → architecture；跨模块架构决策、拒绝方案、平台实测结论与验证边界 → decisions；用户语法与示例 → README / overwrite.md；刻意推迟的重构 → todo
 - 代码注释只写判据与契约；修复过程与版本史留在 CHANGELOG / git，不复制进现行文档
-- CHANGELOG 只写用户可见变化，每条 1–3 句，不记内部清理，不按审查轮次组织，不写测试计数；开发与验证的长期边界收进 CONCLUSIONS，发布与归档细则由 [发布流程](release.md) 持有。26.11.116 之前的历史条目含旧口径（内部清理分组、测试计数），按发布流程的归档规则处理
+- CHANGELOG 只写用户可见变化，每条 1–3 句，不记内部清理，不按审查轮次组织，不写测试计数；开发与验证的长期边界收进 decisions，发布与归档细则由 [发布流程](release.md) 持有。26.11.116 之前的历史条目含旧口径（内部清理分组、测试计数），按发布流程的归档规则处理
 
 ## Git 与流程
 

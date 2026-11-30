@@ -1,31 +1,22 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 
 import { VERSION } from './constants.js';
+import { buildCurlSpawnEnv } from './curl-spawn.js';
 import { formatBytes } from './format.js';
-import { maskUrl } from './text.js';
+import { trackChildProcess } from './lifecycle.js';
+import { lastCurlErrorLine, maskUrl } from './text.js';
 import type { HttpClient, HttpClientOptions, HttpResponse } from './types.js';
 
-/** HTTP 响应体大小上限（50MB）：订阅/内核产物远小于此，超限视为异常（劫持/故障）并中止，防 OOM。 */
 const MAX_RESPONSE_BYTES = 50 * 1024 * 1024;
-
-/** 手动跟随重定向的上限（浏览器同值）：不设上限的环/长链会顶满 timeout 前的整段预算 */
 const MAX_REDIRECTS = 20;
-
-/** fetch manual 模式下需要自行跟随的重定向状态码 */
-const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-/**
- * 错误响应体只读取用于诊断的前缀（64KB）。错误体不参与业务解析，
- * 必须限量读入——!ok 分支若直接 await response.json() 会完全绕过大小上限，
- * 服务端返回超大错误体即可撑爆内存（实测 60MB 错误体使 RSS 增长 300MB+）。
- */
 const MAX_ERROR_BODY_BYTES = 64 * 1024;
 
-/**
- * URL 是否为 https 协议。降级重定向守卫的判据，**必须用 URL 解析而非
- * `startsWith('https://')`**：URL 解析会把 scheme 规范化为小写——`HTTPS://…`
- * 照常 fetch 却绕过 startsWith 判定，整条 https→http 降级检查被跳过。
- * 非法 URL 返回 false（与旧 startsWith 行为一致，fetch 自会报错）。
- */
+let headerTmpSeq = 0;
+
 export function isHttpsUrl(url: string): boolean {
   try {
     return new URL(url).protocol === 'https:';
@@ -35,121 +26,242 @@ export function isHttpsUrl(url: string): boolean {
 }
 
 /**
- * 构造带响应载荷的 HTTP 错误（本模块的 fetch 客户端与 kernel 版本查询的 curl 共用）：
- * message 为 `HTTP <status>`，`response.data` 为限量摘录后尽力解析的错误体——命令层据此
- * 提取「原因/文档」（GitHub 错误体的 message / documentation_url 字段）。
+ * 构造带响应载荷的 HTTP 错误（订阅下载与内核版本查询共用）：
+ * message 为 `HTTP <status>`，`response.data` 为限量摘录后尽力解析的 JSON 错误体。
  */
 export function createHttpError(status: number, bodyText: string): Error & { response: { status: number; data?: Record<string, unknown> } } {
   const error = new Error(`HTTP ${status}`) as Error & { response: { status: number; data?: Record<string, unknown> } };
   error.response = { status };
   try {
-    // 限量摘录：错误体不参与业务解析，只做诊断。curl 路径的 body 已整体读入内存，
-    // 统一在这里截断（fetch 路径读取时已限量，截两次无副作用）
     error.response.data = JSON.parse(bodyText.slice(0, MAX_ERROR_BODY_BYTES)) as Record<string, unknown>;
   } catch {
-    // 错误体读取/解析失败无所谓：status 已足够定位问题
+    /* 非 JSON 错误体忽略，保留 HTTP 状态码即可 */
   }
   return error;
+}
+
+function parseFinalHttpHeaders(rawHeaders: string): { status: number | null; headers: Headers } {
+  const headers = new Headers();
+  const blocks = rawHeaders
+    .split(/\r?\n\r?\n/)
+    .map(b => b.trim())
+    .filter(b => b.startsWith('HTTP/'));
+  const lastBlock = blocks.at(-1);
+  if (!lastBlock) return { status: null, headers };
+
+  const lines = lastBlock.split(/\r?\n/);
+  const statusMatch = lines[0]?.match(/^HTTP\/\S+\s+(\d{3})\b/);
+  const status = statusMatch ? Number.parseInt(statusMatch[1], 10) : null;
+  for (let i = 1; i < lines.length; i++) {
+    const idx = lines[i].indexOf(':');
+    if (idx > 0) {
+      headers.append(lines[i].slice(0, idx).trim(), lines[i].slice(idx + 1).trim());
+    }
+  }
+  return { status, headers };
+}
+
+function makeAbortError(): Error {
+  const err = new Error('This operation was aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function declaredSizeError(bytes: number): Error {
+  return new Error(`响应体过大（${formatBytes(bytes)}，上限 ${formatBytes(MAX_RESPONSE_BYTES)}）`);
 }
 
 export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
   const { timeout = 60_000 } = options;
 
   return {
-    async get(url: string, config?: { signal?: AbortSignal }): Promise<HttpResponse> {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeout);
-      const signal = config?.signal ? AbortSignal.any([controller.signal, config.signal]) : controller.signal;
+    async get(url: string, config?: { signal?: AbortSignal; proxy?: string | null; timeout?: number }): Promise<HttpResponse> {
+      if (config?.signal?.aborted) {
+        throw makeAbortError();
+      }
+      if (!/^https?:/i.test(url.trim())) {
+        throw new Error(`不支持的 URL 协议: ${maskUrl(url)}`);
+      }
+
+      const effectiveTimeoutMs = config?.timeout ?? timeout;
+      const maxTimeSec = Math.max(1, Math.ceil(effectiveTimeoutMs / 1000));
+      const connectTimeoutSec = Math.min(10, maxTimeSec);
+      const httpsInitial = isHttpsUrl(url);
+      const headerFile = path.join(os.tmpdir(), `mihomo-cli-hdr-${process.pid}-${headerTmpSeq++}.tmp`);
+
+      const args = [
+        '-sS',
+        '--location',
+        '--max-redirs',
+        String(MAX_REDIRECTS),
+        '--proto',
+        '=http,https',
+        '--proto-redir',
+        httpsInitial ? '=https' : '=http,https',
+        '--connect-timeout',
+        String(connectTimeoutSec),
+        '--max-time',
+        String(maxTimeSec),
+        '-A',
+        `mihomo-cli/${VERSION}`,
+        '-D',
+        headerFile,
+        ...(config?.proxy ? ['-x', config.proxy] : []),
+        '--',
+        url,
+      ];
+
       try {
-        // 手动逐跳跟随重定向（Node fetch 的 manual 模式可见 Location 头）：
-        // 防 https→http 降级必须逐跳校验——fetch 默认静默跟随协议降级，只查最终地址
-        // 挡不住「先降 http 再跳回 https」的中间明文 hop（订阅 URL 的 token 常被服务器
-        // 保留在重定向查询串里，恰在要防的攻击形态下明文外泄）。本客户端只发 GET、
-        // 只带 UA 头，逐跳重发没有方法/头语义要补；请求形态收在下方循环内单点。
-        // 内核下载走 curl --proto '=https' 有同等防线
-        let currentUrl = url;
-        let response: Response;
-        for (let hop = 0; ; hop++) {
-          response = await fetch(currentUrl, {
-            signal,
-            redirect: 'manual',
-            headers: { 'User-Agent': `mihomo-cli/${VERSION}` },
+        return await new Promise<HttpResponse>((resolve, reject) => {
+          const child = spawn('curl', args, {
+            env: buildCurlSpawnEnv(),
+            stdio: ['ignore', 'pipe', 'pipe'],
           });
-          if (!REDIRECT_STATUSES.has(response.status)) break;
-          if (hop >= MAX_REDIRECTS) {
-            throw new Error(`重定向次数超过 ${MAX_REDIRECTS}，已中止: ${maskUrl(url)}`);
-          }
-          const location = response.headers.get('location');
-          // 无 Location 的 3xx：fetch 自动跟随同样到此为止，按最终响应处理
-          if (!location) break;
-          const nextUrl = new URL(location, currentUrl).toString();
-          if (isHttpsUrl(url) && !isHttpsUrl(nextUrl)) {
-            // 错误消息必须脱敏：降级地址的查询串里常带着订阅 token
-            throw new Error(`请求被重定向到非 https 地址（${maskUrl(nextUrl)}），已拒绝`);
-          }
-          await response.body?.cancel().catch(() => undefined);
-          currentUrl = nextUrl;
-        }
-        if (!response.ok) {
+          const untrack = trackChildProcess(child);
+
+          const decoder = new StringDecoder('utf8');
           let text = '';
-          try {
-            // 限量读取错误体：读满 64KB 即 abort，不把整个 body 拉进内存
-            text = await readBodyWithLimit(response, controller, MAX_ERROR_BODY_BYTES);
-          } catch {
-            // 错误体读取失败无所谓：status 已足够定位问题
-          }
-          throw createHttpError(response.status, text);
-        }
-        // 提前拒绝声明超大的响应，避免把 GB 级 body 读进内存（订阅/内核下载被劫持或故障时的 OOM 防护）
-        const declaredLen = Number(response.headers.get('content-length'));
-        if (Number.isFinite(declaredLen) && declaredLen > MAX_RESPONSE_BYTES) {
-          throw new Error(`响应体过大（${formatBytes(declaredLen)}，上限 ${formatBytes(MAX_RESPONSE_BYTES)}）`);
-        }
-        const text = await readBodyWithLimit(response, controller, MAX_RESPONSE_BYTES);
-        return { data: text, headers: response.headers };
-      } catch (e) {
-        // 定时器到点的 abort（controller 是本客户端自己建的）翻译成超时语义——
-        // 直连被墙正是最常见场景，干等 60s 后收到一句与原因无关的
-        // 「This operation was aborted」无从排查；curl 路径早有同款翻译。
-        // 外部 signal 的中止（订阅自动更新的整体超时）不在此列：调用方按
-        // aborted 分档渲染，消息另有归属，保持原样上抛
-        if (controller.signal.aborted && (e as Error).name === 'AbortError') {
-          throw new Error(`请求超时（${Math.round(timeout / 1000)}s）: ${maskUrl(url)}`);
-        }
-        throw e;
+          let stderr = '';
+          let totalBytes = 0;
+          let finalStatus: number | null = null;
+          let declaredLen = Number.NaN;
+          let abortReason: 'external' | 'timeout' | 'declared-limit' | 'stream-limit' | 'error-truncate' | null = null;
+
+          const killChild = (reason: NonNullable<typeof abortReason>): void => {
+            if (abortReason !== null) return;
+            abortReason = reason;
+            child.kill('SIGTERM');
+          };
+
+          const onExternalAbort = (): void => killChild('external');
+          config?.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+          // JS 层硬超时兜底（略宽于 curl --max-time，防极端挂死，也支持毫秒级单测超时）
+          const timer = setTimeout(() => killChild('timeout'), effectiveTimeoutMs + 250);
+
+          const readFinalHeaders = (): { status: number | null; headers: Headers } => {
+            try {
+              return parseFinalHttpHeaders(fs.readFileSync(headerFile, 'utf8'));
+            } catch {
+              return { status: null, headers: new Headers() };
+            }
+          };
+
+          const ensureHeaderSnapshot = (): void => {
+            if (finalStatus !== null) return;
+            const parsed = readFinalHeaders();
+            if (parsed.status !== null) {
+              finalStatus = parsed.status;
+              declaredLen = Number(parsed.headers.get('content-length'));
+            }
+          };
+
+          child.stdout.on('data', (chunk: Buffer) => {
+            if (abortReason !== null) return;
+            ensureHeaderSnapshot();
+
+            if (finalStatus !== null && finalStatus >= 200 && finalStatus < 300 && Number.isFinite(declaredLen) && declaredLen > MAX_RESPONSE_BYTES) {
+              killChild('declared-limit');
+              return;
+            }
+
+            const isErrorStatus = finalStatus !== null && (finalStatus < 200 || finalStatus >= 300);
+            const limit = isErrorStatus ? MAX_ERROR_BODY_BYTES : MAX_RESPONSE_BYTES;
+            const nextTotal = totalBytes + chunk.byteLength;
+
+            if (nextTotal > limit) {
+              if (isErrorStatus) {
+                const allowed = limit - totalBytes;
+                if (allowed > 0) text += decoder.write(chunk.subarray(0, allowed));
+                totalBytes = limit;
+                killChild('error-truncate');
+              } else {
+                killChild('stream-limit');
+              }
+              return;
+            }
+
+            totalBytes = nextTotal;
+            text += decoder.write(chunk);
+          });
+
+          child.stderr.setEncoding('utf8');
+          child.stderr.on('data', (chunk: string) => {
+            stderr += chunk;
+          });
+
+          child.on('error', err => {
+            untrack();
+            clearTimeout(timer);
+            config?.signal?.removeEventListener('abort', onExternalAbort);
+            reject(err);
+          });
+
+          child.on('close', code => {
+            untrack();
+            clearTimeout(timer);
+            config?.signal?.removeEventListener('abort', onExternalAbort);
+            text += decoder.end();
+
+            if (abortReason === 'external' || config?.signal?.aborted) {
+              reject(makeAbortError());
+              return;
+            }
+            if (abortReason === 'timeout' || code === 28) {
+              reject(new Error(`请求超时（${Math.max(1, Math.round(effectiveTimeoutMs / 1000))}s）: ${maskUrl(url)}`));
+              return;
+            }
+            if (abortReason === 'declared-limit') {
+              reject(declaredSizeError(declaredLen));
+              return;
+            }
+            if (abortReason === 'stream-limit') {
+              reject(new Error(`响应体超过大小上限（${formatBytes(MAX_RESPONSE_BYTES)}）`));
+              return;
+            }
+
+            const parsed = readFinalHeaders();
+
+            if (abortReason === 'error-truncate' && parsed.status !== null) {
+              reject(createHttpError(parsed.status, text));
+              return;
+            }
+
+            if (code !== 0) {
+              if (code === 47) {
+                reject(new Error(`重定向次数超过 ${MAX_REDIRECTS}，已中止: ${maskUrl(url)}`));
+                return;
+              }
+              if (code === 1 && httpsInitial && /protocol.*http.*(disabled|not supported)/i.test(stderr)) {
+                reject(new Error(`请求被重定向到非 https 地址，已拒绝: ${maskUrl(url)}`));
+                return;
+              }
+              const detail = lastCurlErrorLine(stderr) || `curl 退出码 ${code ?? '未知'}`;
+              reject(new Error(`${detail} (${maskUrl(url)})`));
+              return;
+            }
+
+            if (parsed.status !== null && (parsed.status < 200 || parsed.status >= 300)) {
+              reject(createHttpError(parsed.status, text));
+              return;
+            }
+
+            const finalDeclared = Number(parsed.headers.get('content-length'));
+            if (Number.isFinite(finalDeclared) && finalDeclared > MAX_RESPONSE_BYTES) {
+              reject(declaredSizeError(finalDeclared));
+              return;
+            }
+
+            resolve({ data: text, headers: parsed.headers });
+          });
+        });
       } finally {
-        clearTimeout(timer);
+        try {
+          fs.rmSync(headerFile, { force: true });
+        } catch {
+          /* ignore */
+        }
       }
     },
   };
-}
-
-/**
- * 流式读取响应体并强制大小上限：即使服务端不声明 Content-Length（分块传输），
- * 累计超过 limit 也立即 abort 中止，避免边读边膨胀撑爆内存。
- * 成功路径用 MAX_RESPONSE_BYTES，错误路径用更小的 MAX_ERROR_BODY_BYTES。
- */
-async function readBodyWithLimit(response: Response, controller: AbortController, limit: number): Promise<string> {
-  if (!response.body) return response.text();
-  const reader = response.body.getReader();
-  const decoder = new StringDecoder('utf8');
-  let text = '';
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        total += value.byteLength;
-        if (total > limit) {
-          controller.abort();
-          throw new Error(`响应体超过大小上限（${formatBytes(limit)}）`);
-        }
-        text += decoder.write(value);
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return text + decoder.end();
 }
