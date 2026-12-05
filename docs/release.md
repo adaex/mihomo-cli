@@ -100,7 +100,7 @@ MIHOMO_CLI_DIR=/tmp/vp/data MIHOMO_CLI_DAEMON_LABEL="com.mihomo-cli.pack-smoke-$
 
 每次 CI 的 npm publish 与 GitHub Release 都成功后，立即更新自己的在线 edge；这一步是发布收尾，不能省略
 
-1. 先跑 `ssh-net status`，以当时的拓扑和输出确认 edge 清单与入口，不把当前主机名硬编码成永久清单
+1. 从 `/etc/wg-net/peers.conf` 与 `~/.ssh/config` 核对当前 edge 别名清单与入口，不把当前主机名硬编码成永久清单（外出经 WireGuard 虚拟地址、在办公室经 `~/.ssh/edge-addr/` 直连）
 2. 对可连接的 edge 先只读核对 `node --version`、`npm --version` 与 `mihomo-cli version`；版本满足要求且不是本次版本时执行：
 
    ```bash
@@ -109,5 +109,5 @@ MIHOMO_CLI_DIR=/tmp/vp/data MIHOMO_CLI_DAEMON_LABEL="com.mihomo-cli.pack-smoke-$
 
    已是本次版本的只核实，不重复安装；输出必须确认实际运行的就是本次版本
 3. 可连接的 edge 遇到 registry 尚未落地时，不能跳过收尾：继续等待并重试，直到指定版本安装且实际运行版本核实成功，不退回 `@latest`。安装固定使用 `--prefer-online`，避免独立版本 URL 已返回 200、npm 却仍因本地旧版本清单缓存报 `ETARGET`；不清空整个 npm 缓存
-4. 无法解析地址、连接失败、已离线或地址过期的 edge 直接忽略，不尝试唤醒、不守候，也不给用户布置恢复步骤
+4. 无法解析地址、连接失败或已离线的 edge 直接忽略，不尝试唤醒、不守候，也不给用户布置恢复步骤
 5. 收尾按「已更新 <清单>；已跳过 <清单及原因>」汇报，跳过不等于已更新，不必把离线机器当阻塞事项
