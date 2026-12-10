@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -675,25 +674,31 @@ func referencedLockedKeys(m map[string]any) []string {
 	return out
 }
 
-func snapshotLocked(m map[string]any) map[string]any {
-	snap := make(map[string]any)
+func snapshotLocked(m map[string]any) map[string][]byte {
+	snap := make(map[string][]byte)
 	for _, k := range LockedConfigKeys {
 		if v, ok := m[k]; ok {
-			snap[k] = deepClone(v)
+			if raw, err := json.Marshal(v); err == nil {
+				snap[k] = raw
+			}
 		}
 	}
 	return snap
 }
 
-func diffLocked(before, after map[string]any) []string {
+func diffLocked(before map[string][]byte, after map[string]any) []string {
 	var changed []string
 	for _, k := range LockedConfigKeys {
-		bVal, had := before[k]
 		aVal, has := after[k]
 		if !has {
 			continue
 		}
-		if !had || !reflect.DeepEqual(bVal, aVal) {
+		bRaw, had := before[k]
+		aRaw, err := json.Marshal(aVal)
+		if err != nil {
+			continue
+		}
+		if !had || !bytes.Equal(bRaw, aRaw) {
 			changed = append(changed, k)
 		}
 	}
@@ -706,25 +711,6 @@ func cloneMap(src map[string]any) map[string]any {
 		dst[k] = v
 	}
 	return dst
-}
-
-func deepClone(v any) any {
-	switch x := v.(type) {
-	case map[string]any:
-		m := make(map[string]any, len(x))
-		for k, val := range x {
-			m[k] = deepClone(val)
-		}
-		return m
-	case []any:
-		s := make([]any, len(x))
-		for i, item := range x {
-			s[i] = deepClone(item)
-		}
-		return s
-	default:
-		return v
-	}
 }
 
 func firstLine(s string) string {
