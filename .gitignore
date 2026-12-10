@@ -1,24 +1,6 @@
-# Dependencies
-node_modules/
-
-# Build output
-dist/
-
-# OS files
+/mihomo-cli
+/mh
+/dist/
+*.test
+*.out
 .DS_Store
-Thumbs.db
-*.swp
-*.swo
-
-# IDE
-.idea/
-.vscode/
-*.sublime-*
-
-# Temporary
-*.tmp
-*.temp
-.cache/
-
-# Claude Code 本地状态
-/.claude/

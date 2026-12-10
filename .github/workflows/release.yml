@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run tests
+        run: go test -race ./...
+
+      - name: Build and sign macOS arm64 binary
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist/pkg
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
+            go build -trimpath -ldflags "-s -w -X main.Version=${VERSION}" \
+            -o dist/pkg/mihomo-cli ./cmd/mihomo-cli
+          codesign --force --sign - --identifier local.mihomo-cli dist/pkg/mihomo-cli
+          cp LICENSE README.md dist/pkg/
+          tar -C dist/pkg -czf "dist/mihomo-cli_${VERSION}_darwin_arm64.tar.gz" mihomo-cli LICENSE README.md
+          (cd dist && shasum -a 256 "mihomo-cli_${VERSION}_darwin_arm64.tar.gz" > checksums.txt)
+          cat dist/checksums.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            "dist/mihomo-cli_${GITHUB_REF_NAME}_darwin_arm64.tar.gz" \
+            "dist/checksums.txt" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes
