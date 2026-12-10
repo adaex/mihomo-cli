@@ -1,5 +1,15 @@
 # Changelog
 
+## [26.12.122] - 2026-12-11
+
+### 架构重构（Go 单二进制 + Homebrew 分发）
+
+- **全面使用 Go 重写并收敛命令面**：脱离 Node.js/npm 运行时，通过 `adaex/homebrew-tap` 分发预编译签名二进制（同时安装 `mihomo-cli` 与 `mh`），内核直接复用 Homebrew Core 官方 `mihomo`（移除内建内核下载器 `kernel` 命令）
+- **精简至 9 个核心命令**：`start`、`stop`、`status`、`sub`（+ `use`）、`config`、`ow`、`logs`、`ui`、`doctor`；移除 TUN 模式、`sudo`、`install`/`uninstall`、`reset`、`dir` 与 `launchctl disable` 表维护
+- **LaunchAgent 规范化与零签名崩溃升级**：服务标签定为 `local.mihomo-cli-service`，日志路径定为 `~/.mihomo-cli/logs/mihomo-cli-service.log`；`start` 写 plist 并 `bootstrap`（运行中优先控制器 API 热重载，失败回退 `bootout` + `bootstrap`，绝不使用 `kickstart -k`），`stop` 卸载并删除 plist
+- **Python3 外部覆写脚本钩子**：将脚本覆写由 Node `.mjs` 切换为系统 `/usr/bin/python3 -I` 执行的 `overwrite*.py`（stdin/stdout JSON 协议），`status` 与 `config` 可精确区分脚本命中（`applied: true`）与不适用；保留全部 YAML 顶层操作符（`key!`、`+key`、`key+`）、`match` 与 `enabled` 语义
+- **默认关闭 `geo-auto-update`**：消除每次启动直连 GitHub 拉取 GEO 数据超时产生的日志红错；全写操作统一收口至单把内核 `flock` 锁
+
 ## [26.12.121] - 2026-12-01
 
 ### 新增

@@ -1,32 +1,15 @@
 # CLAUDE.md
 
-本仓开发入口。这里只保留每次任务都需要的事实、安全边界与文档导航；具体做法按任务打开，不预读链接文档
-
-## 项目
-
-macOS 命令行客户端，TypeScript ESM，Node.js >= 24.20.0。入口 `src/index.ts`，tsx 开发，tsup 打包。命令入口 `mihomo-cli`（全称）/ `mh`（简写），`package.json` 的 bin 是唯一登记表
+本仓是面向 macOS 的极简 `mihomo` 命令行托管工具（Go 单二进制，命令 `mihomo-cli` / `mh`，通过 Homebrew Tap 分发并复用官方 `mihomo` 内核）
 
 ## 常驻安全边界
 
-- 开发验证不得操作真实的 `~/.mihomo-cli`、LaunchAgent 或系统网络设置；不把裸 `npm run dev` 当验证命令，隔离要求见 [开发约定](docs/development.md)
-- 真实 sudo/TUN 与永久污染 launchd disabled 表的用例不自动执行；测试边界见 [开发约定](docs/development.md#自动化测试边界)
-- 只有查改当前用户真实的 `~/.mihomo-cli` 时才读 [本机真实配置](docs/local-config.md)；普通开发与隔离测试无需加载，也不得拿真实配置做夹具
+- 开发与测试**严禁**操作真实的 `~/.mihomo-cli`、真实 `~/Library/LaunchAgents/local.mihomo-cli-service.plist` 或真实 `launchctl` 服务；隔离测试通过 `MIHOMO_CLI_DIR`、`MIHOMO_CLI_LAUNCH_AGENTS_DIR`、`MIHOMO_CLI_SERVICE_LABEL`、`MIHOMO_BIN` 全量重定向至临时目录
+- 绝不向本仓引入 TUN 模式、`sudo` 提权或 `launchctl disable` 表操作
+- 必须保留 28 个入站与控制面系统锁定键剥除与 `mihomo -t` 校验；LaunchAgent 升级/回退统一使用 `bootout` + `bootstrap`（禁止 `kickstart -k`）
 
-## 按任务打开
+## 开发与发布
 
-| 文档 | 什么时候打开 |
-| --- | --- |
-| [开发约定](docs/development.md) | 改代码或测试前阅读全文；改项目文档时只读「文档归属」与「Git 与流程」 |
-| [架构与契约](docs/architecture.md) | 查模块职责、产品边界或跨模块契约；改对应域前只读相关节 |
-| [README](README.md) | 查改用户承诺、命令行为或使用示例 |
-| [覆写配置详版](docs/overwrite.md) | 查改覆写的用户语法与示例；不是内部实现约定 |
-| [安全说明](SECURITY.md) | 查改安全边界、漏洞报告方式或支持范围 |
-| [重构待办](docs/todo.md) | 正要改对应域，需要核对刻意推迟的结构性重构 |
-| [发布流程](docs/release.md) | 用户明确要求发布时 |
-
-## 需要查证时再打开
-
-| 文档 | 什么时候打开 |
-| --- | --- |
-| [架构决策与实测边界](docs/decisions.md) | 需要决策背景、拒绝过的方案、平台实测结论、已知边界或手工验证范围；按 D 编号或小节标题搜索，改到对应代码时同步更新 |
-| [CHANGELOG](CHANGELOG.md) | 查用户可见版本历史或补当轮变化；[归档](docs/changelog/CHANGELOG-archive.md) 不作为现行约定加载 |
+- 跑全套隔离测试：`go test -v -race ./...`
+- 本仓为 GitHub 代码仓：改动须先切分支（worktree）提 PR 合入，合入后回主分支 pull 核实再清理 worktree
+- 发布版本：在 `main` 打 tag（`git tag -a v26.12.x -m "v26.12.x" && git push origin v26.12.x`），待 GitHub Actions 上传 Release 后执行 `./scripts/update-tap.sh v26.12.x` 更新 Homebrew Tap
