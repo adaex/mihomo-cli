@@ -118,7 +118,11 @@ else:
 		t.Fatalf("expected 2 python scripts loaded first, got %+v", loaded)
 	}
 
-	out, rep, err := Apply(context.Background(), map[string]any{"proxies": []any{}}, loaded.OK, Scope{
+	out, rep, err := Apply(context.Background(), map[string]any{
+		"port":       7890, // 模拟 yaml.v3 解析出的 int，经 JSON 往返后会变 float64，不应误报
+		"socks-port": 7891,
+		"proxies":    []any{},
+	}, loaded.OK, Scope{
 		SubName: "mini0",
 		SubURL:  "https://update.example.com/mini.yaml",
 	})
@@ -134,6 +138,9 @@ else:
 	joinedWarn := strings.Join(rep.Warnings, "\n")
 	if !strings.Contains(joinedWarn, "自定义提醒") || !strings.Contains(joinedWarn, "mixed-port") {
 		t.Fatalf("expected custom warning and locked key warning, got %q", joinedWarn)
+	}
+	if strings.Contains(joinedWarn, "socks-port") {
+		t.Fatalf("unchanged int locked key must not false-positive after JSON round-trip: %q", joinedWarn)
 	}
 	if groups, ok := out["proxy-groups"].([]any); !ok || len(groups) != 1 {
 		t.Fatalf("expected proxy-groups rewritten by python script: %+v", out)
