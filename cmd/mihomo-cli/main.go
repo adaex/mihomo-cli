@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/adaex/mihomo-cli/internal/cli"
 )
@@ -10,6 +13,8 @@ import (
 var Version = "dev"
 
 func main() {
-	app := &cli.App{Version: Version}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	app := &cli.App{Version: Version, Ctx: ctx}
 	os.Exit(app.Run(os.Args[1:]))
 }

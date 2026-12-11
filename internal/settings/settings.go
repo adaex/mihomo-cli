@@ -147,25 +147,28 @@ func ResolveSub(subs []Subscription, pattern string) (*Subscription, error) {
 	return nil, fmt.Errorf("匹配到多个订阅（%s），请更精确指定", strings.Join(names, ", "))
 }
 
-// Load 读取 settings.json（不存在返空结构体，损坏自动保留首份 .bak 备份）。
+// Load 只读加载 settings.json（不存在返空结构体，损坏不写盘以免只读命令产生副作用；出错时仍返回非空默认结构体以便只读命令安全降级）。
 func Load(layout paths.Layout) (*Settings, error) {
 	raw, err := os.ReadFile(layout.SettingsFile)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return &Settings{}, nil
 		}
-		return nil, err
+		return &Settings{}, err
 	}
 	// 严格要求顶层 JSON 对象
 	var obj map[string]any
 	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
-		backupCorrupt(layout.SettingsFile)
-		return &Settings{}, fmt.Errorf("settings.json 损坏（已备份 .bak），请检查文件内容")
+		return &Settings{}, errors.New("settings.json 损坏，请检查文件内容")
 	}
 	var s Settings
 	if err := json.Unmarshal(raw, &s); err != nil {
-		backupCorrupt(layout.SettingsFile)
 		return &Settings{}, fmt.Errorf("settings.json 字段格式错误：%w", err)
+	}
+	for _, sub := range s.Subscriptions {
+		if !IsSafeSubName(sub.Name) {
+			return &Settings{}, fmt.Errorf("settings.json 中存在非法订阅名 %q（仅允许字母/数字/点/下划线/短横线且不能含 ..）", sub.Name)
+		}
 	}
 	return &s, nil
 }
@@ -183,7 +186,7 @@ func Save(layout paths.Layout, s *Settings) error {
 	return paths.AtomicWriteFile(layout.SettingsFile, data, 0600)
 }
 
-// LoadCache 读取 subscriptions/cache.json（不存在返空表）。
+// LoadCache 只读加载 subscriptions/cache.json（不存在或损坏返空表，不主动写盘）。
 func LoadCache(layout paths.Layout) SubCache {
 	raw, err := os.ReadFile(layout.SubsCacheFile)
 	if err != nil {
@@ -191,7 +194,6 @@ func LoadCache(layout paths.Layout) SubCache {
 	}
 	var c SubCache
 	if err := json.Unmarshal(raw, &c); err != nil || c == nil {
-		backupCorrupt(layout.SubsCacheFile)
 		return make(SubCache)
 	}
 	return c
@@ -210,34 +212,18 @@ func SaveCache(layout paths.Layout, c SubCache) error {
 	return paths.AtomicWriteFile(layout.SubsCacheFile, data, 0600)
 }
 
-// IsStale 判断订阅缓存是否已超过更新间隔（默认 12 小时）。
-func IsStale(entry CacheEntry, now time.Time) bool {
+// NeedsAutoUpdate 判断启动时是否需要自动刷新订阅（缺失或异常更新时间也会触发，失败自动回退本地缓存）。
+func NeedsAutoUpdate(entry CacheEntry, now time.Time) bool {
 	if entry.UpdatedAt == "" {
-		return false
+		return true
 	}
 	t, err := time.Parse(time.RFC3339, entry.UpdatedAt)
-	if err != nil {
-		t, err = time.Parse(time.RFC3339Nano, entry.UpdatedAt)
-		if err != nil {
-			return false
-		}
-	}
-	if t.After(now) {
-		return false
+	if err != nil || t.After(now) {
+		return true
 	}
 	hours := DefaultUpdateIntervalHours
 	if entry.UpdateInterval != nil && *entry.UpdateInterval > 0 {
 		hours = *entry.UpdateInterval
 	}
 	return now.Sub(t) > time.Duration(hours)*time.Hour
-}
-
-func backupCorrupt(file string) {
-	bak := file + ".bak"
-	if _, err := os.Stat(bak); err == nil {
-		return // 保留第一份原始备份
-	}
-	if data, err := os.ReadFile(file); err == nil {
-		_ = os.WriteFile(bak, data, 0600)
-	}
 }

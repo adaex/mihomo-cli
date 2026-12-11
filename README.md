@@ -12,7 +12,7 @@
   - 默认 `geo-auto-update: false`，消除启动期 GitHub GEO 超时报错噪音
   - 订阅下载默认直连（显式隔离 shell 代理环境防自死循环），失败时若本机混合端口在听自动经代理重试一次
   - 单把内核 `flock` 互斥锁保护所有写操作
-- **声明式 YAML + Python3 覆写**：支持 `key!`（强制覆盖）、`+key`（数组前插）、`key+`（数组追加）、`match` 作用域与 `enabled: false`，以及通过系统 `/usr/bin/python3 -I` 执行的 `overwrite*.py` 脚本钩子（精确回报 `applied` 状态）
+- **声明式 YAML + JS 覆写**：YAML 支持 `key!`（强制覆盖）、`+key`（数组前插）、`key+`（数组追加）与 `enabled: false`；按订阅筛选与动态改造由 `overwrite*.js` / `overwrite*.mjs` 承载（仅存在 JS 脚本时按需调用 `bun`，纯 YAML 覆写零额外依赖）
 
 ## 安装
 
@@ -42,7 +42,7 @@ mh doctor                        # 全面体检内核、配置、端口、覆写
 
 - `settings.json`（`0600`）：订阅列表、当前订阅、覆写总开关、可选端口与密钥覆盖
 - `subscriptions/<名称>.yaml` & `cache.json`：订阅原始缓存与流量/到期元数据
-- `overwrite*.py` / `overwrite*.yaml`：用户覆写文件（详见 [docs/overwrite.md](docs/overwrite.md)）
+- `overwrite*.js` / `overwrite*.mjs` / `overwrite*.yaml`：用户覆写文件（详见 [docs/overwrite.md](docs/overwrite.md)）
 - `runtime/config.yaml` & `runtime/mihomo-cli-service -> /opt/homebrew/bin/mihomo`
 - `logs/mihomo-cli-service.log`：服务日志（超 2 MiB 启动/重启时自动单代轮转）
 - `data/`：`mihomo -d` 工作目录

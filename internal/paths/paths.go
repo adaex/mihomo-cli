@@ -37,17 +37,32 @@ type Layout struct {
 	LaunchAgentDir string
 	PlistFile      string
 	MihomoBin      string
+	BunBin         string
+	LaunchctlBin   string
 }
 
 // Resolve 根据当前环境构建隔离安全的路径布局。
 func Resolve() (Layout, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
+	root := strings.TrimSpace(os.Getenv("MIHOMO_CLI_DIR"))
+	laDir := strings.TrimSpace(os.Getenv("MIHOMO_CLI_LAUNCH_AGENTS_DIR"))
+	if root == "" || laDir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return Layout{}, err
+		}
+		if root == "" {
+			root = filepath.Join(home, ".mihomo-cli")
+		}
+		if laDir == "" {
+			laDir = filepath.Join(home, "Library", "LaunchAgents")
+		}
+	}
+	var err error
+	if root, err = filepath.Abs(root); err != nil {
 		return Layout{}, err
 	}
-	root := strings.TrimSpace(os.Getenv("MIHOMO_CLI_DIR"))
-	if root == "" {
-		root = filepath.Join(home, ".mihomo-cli")
+	if laDir, err = filepath.Abs(laDir); err != nil {
+		return Layout{}, err
 	}
 
 	label := DefaultServiceLabel
@@ -58,15 +73,8 @@ func Resolve() (Layout, error) {
 		label = raw
 	}
 
-	laDir := strings.TrimSpace(os.Getenv("MIHOMO_CLI_LAUNCH_AGENTS_DIR"))
-	if laDir == "" {
-		laDir = filepath.Join(home, "Library", "LaunchAgents")
-	}
-
-	mihomoBin := strings.TrimSpace(os.Getenv("MIHOMO_BIN"))
-	if mihomoBin == "" {
-		mihomoBin = FindMihomoBin()
-	}
+	mihomoBin := resolveBinEnv("MIHOMO_BIN", FindMihomoBin)
+	launchctlBin := resolveBinEnv("MIHOMO_CLI_LAUNCHCTL_BIN", func() string { return "/bin/launchctl" })
 
 	subsDir := filepath.Join(root, "subscriptions")
 	logsDir := filepath.Join(root, "logs")
@@ -89,7 +97,35 @@ func Resolve() (Layout, error) {
 		LaunchAgentDir: laDir,
 		PlistFile:      filepath.Join(laDir, label+".plist"),
 		MihomoBin:      mihomoBin,
+		LaunchctlBin:   launchctlBin,
 	}, nil
+}
+
+// ResolveBunBin 按需解析 bun 运行时路径（仅在存在 JS 覆写脚本时调用，避免纯 YAML 命令扫描 PATH）。
+func (l Layout) ResolveBunBin() string {
+	if l.BunBin != "" {
+		return l.BunBin
+	}
+	return resolveBinEnv("MIHOMO_CLI_BUN_BIN", FindBunBin)
+}
+
+func resolveBinEnv(envKey string, fallback func() string) string {
+	v := strings.TrimSpace(os.Getenv(envKey))
+	if v == "" {
+		return fallback()
+	}
+	if !strings.ContainsRune(v, os.PathSeparator) {
+		p, err := exec.LookPath(v)
+		if err != nil {
+			// 严禁对裸命令名回落 filepath.Abs（防止绕过 Go exec.ErrDot 在 cwd 下执行同名文件）
+			return ""
+		}
+		v = p
+	}
+	if abs, err := filepath.Abs(v); err == nil {
+		return abs
+	}
+	return v
 }
 
 // IsValidServiceLabel 校验 launchd label 安全性，防止路径穿越。
@@ -97,17 +133,35 @@ func IsValidServiceLabel(label string) bool {
 	return reServiceLabel.MatchString(label) && !strings.Contains(label, "..")
 }
 
+// IsExecutableFile 判断路径指向常规可执行文件（非目录且含执行权限）。
+func IsExecutableFile(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir() && st.Mode()&0111 != 0
+}
+
 // FindMihomoBin 按 Homebrew 官方安装路径与 PATH 查找 mihomo 内核。
 func FindMihomoBin() string {
-	for _, cand := range []string{"/opt/homebrew/bin/mihomo", "/usr/local/bin/mihomo"} {
-		if st, err := os.Stat(cand); err == nil && !st.IsDir() && st.Mode()&0111 != 0 {
+	return findBinary("mihomo", "/opt/homebrew/bin/mihomo", "/usr/local/bin/mihomo", "/opt/homebrew/bin/mihomo")
+}
+
+// FindBunBin 按 Homebrew 安装路径与 PATH 查找 bun 运行时（不存在返回空字符串）。
+func FindBunBin() string {
+	return findBinary("bun", "/opt/homebrew/bin/bun", "/usr/local/bin/bun", "")
+}
+
+func findBinary(name, primary, secondary, fallback string) string {
+	for _, cand := range []string{primary, secondary} {
+		if IsExecutableFile(cand) {
 			return cand
 		}
 	}
-	if p, err := exec.LookPath("mihomo"); err == nil {
+	if p, err := exec.LookPath(name); err == nil {
+		if abs, err := filepath.Abs(p); err == nil {
+			return abs
+		}
 		return p
 	}
-	return "/opt/homebrew/bin/mihomo"
+	return fallback
 }
 
 // EnsureDirs 确保必需目录存在（权限 0700 保护敏感凭据）。
@@ -183,6 +237,9 @@ func AcquireLock(lockPath string, timeout time.Duration) (*FileLock, error) {
 		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
 			return &FileLock{f: f}, nil
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
 		}
 		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
 			_ = f.Close()

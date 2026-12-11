@@ -2,6 +2,7 @@ package sub
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/adaex/mihomo-cli/internal/config"
 	"github.com/adaex/mihomo-cli/internal/paths"
+	"github.com/adaex/mihomo-cli/internal/service"
 	"github.com/adaex/mihomo-cli/internal/settings"
 )
 
@@ -38,7 +40,7 @@ type DownloadResult struct {
 // ValidateURL 校验订阅 URL 是否为合法 http/https 地址。
 func ValidateURL(raw string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return "", fmt.Errorf("订阅 URL 无效（需以 http:// 或 https:// 开头）")
 	}
 	return u.String(), nil
@@ -73,7 +75,7 @@ func Download(ctx context.Context, rawURL string, localMixedPort int, timeout ti
 	if err == nil {
 		return res, nil
 	}
-	if localMixedPort > 0 && isPortListening("127.0.0.1", localMixedPort) {
+	if ctx.Err() == nil && service.IsPortListening("127.0.0.1", localMixedPort) {
 		proxyAddr := fmt.Sprintf("http://127.0.0.1:%d", localMixedPort)
 		if res2, err2 := fetchOnce(ctx, rawURL, proxyAddr, timeout); err2 == nil {
 			res2.ViaProxy = true
@@ -105,18 +107,18 @@ func fetchOnce(ctx context.Context, rawURL string, proxyURL string, timeout time
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeURLError(err)
 	}
 	req.Header.Set("User-Agent", userAgent)
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeURLError(err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("HTTP %d %s", resp.StatusCode, resp.Status)
+		return nil, fmt.Errorf("HTTP %s", resp.Status)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSubBytes+1))
@@ -127,8 +129,12 @@ func fetchOnce(ctx context.Context, rawURL string, proxyURL string, timeout time
 		return nil, fmt.Errorf("订阅内容超过 %d MiB 限制", maxSubBytes/(1024*1024))
 	}
 
-	// 验证下载内容为合法 YAML 映射，避免用错误页面覆盖已有好缓存
-	if _, err := config.ParseYAML(body, "下载的订阅"); err != nil {
+	// 验证下载内容为合法订阅 YAML（且包含节点/代理组/provider，避免 JSON 错误页覆盖已有好缓存）
+	parsed, err := config.ParseYAML(body, "下载的订阅")
+	if err != nil {
+		return nil, err
+	}
+	if err := validateSubscriptionContent(parsed); err != nil {
 		return nil, err
 	}
 
@@ -137,6 +143,34 @@ func fetchOnce(ctx context.Context, rawURL string, proxyURL string, timeout time
 		Raw:   body,
 		Entry: entry,
 	}, nil
+}
+
+func sanitizeURLError(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return fmt.Errorf("%s %s: %w", ue.Op, MaskURL(ue.URL), ue.Err)
+	}
+	return err
+}
+
+func validateSubscriptionContent(parsed map[string]any) error {
+	if p, ok := parsed["proxies"].([]any); ok && len(p) > 0 {
+		return nil
+	}
+	if g, ok := parsed["proxy-groups"].([]any); ok && len(g) > 0 {
+		return nil
+	}
+	if pp, ok := parsed["proxy-providers"].(map[string]any); ok && len(pp) > 0 {
+		return nil
+	}
+	for _, k := range []string{"error", "message", "msg", "info"} {
+		if s, ok := parsed[k].(string); ok {
+			if clean := sanitizeText(s); clean != "" {
+				return fmt.Errorf("订阅内容不含有效节点来源（服务端返回：%s）", clean)
+			}
+		}
+	}
+	return errors.New("订阅内容不含有效节点来源（proxies / proxy-groups / proxy-providers 均为空）")
 }
 
 // ParseHeaders 解析机场常见订阅响应头（Subscription-Userinfo / Profile-Update-Interval 等）。
@@ -188,17 +222,66 @@ func ParseHeaders(h http.Header, now time.Time) settings.CacheEntry {
 	return entry
 }
 
-// SaveDownloaded 原子写入订阅原始 YAML 并更新 subscriptions/cache.json。
+// SaveDownloaded 原子写入订阅原始 YAML 并更新 subscriptions/cache.json（cache 写入失败自动回滚原始文件）。
 func SaveDownloaded(layout paths.Layout, name string, res *DownloadResult) error {
 	if err := layout.EnsureDirs(); err != nil {
 		return err
 	}
-	if err := paths.AtomicWriteFile(layout.SubRawPath(name), res.Raw, 0600); err != nil {
+	rawPath := layout.SubRawPath(name)
+	bakPath := fmt.Sprintf("%s.bak.%d", rawPath, time.Now().UnixNano())
+	var (
+		linkedBak bool
+		prevRaw   []byte
+		hadPrev   bool
+	)
+	if err := os.Link(rawPath, bakPath); err == nil {
+		hadPrev = true
+		linkedBak = true
+	} else if !os.IsNotExist(err) {
+		hadPrev = true
+		if data, readErr := os.ReadFile(rawPath); readErr == nil {
+			prevRaw = data
+		}
+	}
+	defer func() {
+		if linkedBak {
+			_ = os.Remove(bakPath)
+		}
+	}()
+
+	if err := paths.AtomicWriteFile(rawPath, res.Raw, 0600); err != nil {
 		return err
 	}
 	cache := settings.LoadCache(layout)
 	cache[name] = res.Entry
-	return settings.SaveCache(layout, cache)
+	if err := settings.SaveCache(layout, cache); err != nil {
+		switch {
+		case linkedBak:
+			linkedBak = false
+			if os.Rename(bakPath, rawPath) != nil {
+				return fmt.Errorf("%w（注意：回滚旧订阅文件失败，备份保留于 %s）", err, bakPath)
+			}
+		case prevRaw != nil:
+			_ = paths.AtomicWriteFile(rawPath, prevRaw, 0600)
+		case !hadPrev:
+			_ = os.Remove(rawPath)
+		}
+		return err
+	}
+	return nil
+}
+
+// RemoveCache 删除指定订阅的本地原始 YAML 与 cache.json 索引记录。
+func RemoveCache(layout paths.Layout, name string) (rawErr, cacheErr error) {
+	if err := os.Remove(layout.SubRawPath(name)); err != nil && !os.IsNotExist(err) {
+		rawErr = err
+	}
+	cache := settings.LoadCache(layout)
+	if _, exists := cache[name]; exists {
+		delete(cache, name)
+		cacheErr = settings.SaveCache(layout, cache)
+	}
+	return rawErr, cacheErr
 }
 
 // ReadRaw 读取指定订阅的本地缓存 YAML。
@@ -215,11 +298,7 @@ func ReadRaw(layout paths.Layout, name string) ([]byte, error) {
 
 // MaskURL 对订阅 URL 中的路径与查询参数脱敏，防泄露 token。
 func MaskURL(raw string) string {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Host == "" {
-		return "***"
-	}
-	return fmt.Sprintf("%s://%s/***", u.Scheme, u.Host)
+	return config.MaskURL(raw)
 }
 
 // FormatBytes 格式化字节数（GiB / MiB）。
@@ -262,15 +341,6 @@ func FormatTraffic(e settings.CacheEntry) string {
 		parts = append(parts, label)
 	}
 	return strings.Join(parts, "，")
-}
-
-func isPortListening(host string, port int) bool {
-	conn, err := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", host, port), 500*time.Millisecond)
-	if err != nil {
-		return false
-	}
-	_ = conn.Close()
-	return true
 }
 
 func sanitizeText(s string) string {

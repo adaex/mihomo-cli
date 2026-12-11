@@ -1,15 +1,10 @@
 version: 2
 updates:
-  # 运行时依赖（dependencies）单独开 PR 以便及时关注安全更新，构建与测试工具链合并为一组
-  - package-ecosystem: npm
+  - package-ecosystem: gomod
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
-    groups:
-      dev-dependencies:
-        dependency-type: development
-  # CI 只有一个 workflow，但 actions 的大版本更新不跟会在 runner 侧变旧
   - package-ecosystem: github-actions
     directory: /
     schedule:

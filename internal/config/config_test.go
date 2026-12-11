@@ -81,9 +81,80 @@ rules:
 		t.Fatalf("expected default tolerance 50, got %v", grp["tolerance"])
 	}
 
-	redacted := RedactYAML(res.YAML)
-	if strings.Contains(redacted, "my-secret") || !strings.Contains(redacted, `secret: "***"`) {
+	redacted, err := DumpYAML(RedactConfig(res.Config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(redacted, "my-secret") || (!strings.Contains(redacted, `secret: '***'`) && !strings.Contains(redacted, `secret: "***"`)) {
 		t.Fatalf("expected secret redacted:\n%s", redacted)
+	}
+}
+
+func TestBuildStripsTunHandlesNullProfileAndRedactsCredentials(t *testing.T) {
+	root := t.TempDir()
+	layout := paths.Layout{
+		RootDir:    root,
+		SubsDir:    filepath.Join(root, "subscriptions"),
+		LogsDir:    filepath.Join(root, "logs"),
+		DataDir:    filepath.Join(root, "data"),
+		RuntimeDir: filepath.Join(root, "runtime"),
+	}
+
+	subYAML := []byte(`
+tun:
+  enable: true
+  stack: system
+profile:
+proxies:
+  - name: N1
+    type: vless
+    server: 1.2.3.4
+    port: 443
+    uuid: super-secret-uuid-123
+    password: secret-password-456
+  - name: N2
+    type: snell
+    server: 1.2.3.4
+    port: 443
+    psk: snell-psk-789
+    password: 12345678
+    ws-opts:
+      headers:
+        Authorization: Bearer header-secret-abc
+        Cookie:
+          - sid=cookie-secret-xyz
+proxy-providers:
+  p1:
+    type: http
+    url: https://provider.example.com/sub?token=VERY_SECRET_TOKEN
+rules:
+  - MATCH,DIRECT
+`)
+
+	st := &settings.Settings{ControllerSecret: "line1\nline2-secret"}
+	res, err := Build(context.Background(), layout, st, subYAML, overwrite.Scope{SubName: "mini0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, hasTun := res.Config["tun"]; hasTun {
+		t.Fatal("tun section must be stripped in Build")
+	}
+	prof, ok := res.Config["profile"].(map[string]any)
+	if !ok || prof["store-selected"] != true {
+		t.Fatalf("expected null profile replaced with store-selected=true, got %+v", res.Config["profile"])
+	}
+
+	redacted, err := DumpYAML(RedactConfig(res.Config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range []string{"line1", "line2-secret", "super-secret-uuid-123", "secret-password-456", "snell-psk-789", "12345678", "header-secret-abc", "cookie-secret-xyz", "VERY_SECRET_TOKEN"} {
+		if strings.Contains(redacted, leak) {
+			t.Fatalf("credential %q leaked in redacted YAML:\n%s", leak, redacted)
+		}
+	}
+	if !strings.Contains(redacted, "https://provider.example.com/***") {
+		t.Fatalf("expected provider URL masked:\n%s", redacted)
 	}
 }
 
@@ -101,5 +172,27 @@ func TestValidateWithFakeKernel(t *testing.T) {
 	}
 	if err := ValidateWithKernel(context.Background(), layout, "mixed-port: 7890\n"); err != nil {
 		t.Fatalf("expected fake kernel validation pass: %v", err)
+	}
+	// 只读校验不应主动创建不存在的 DataDir / RuntimeDir
+	if _, err := os.Stat(layout.RuntimeDir); !os.IsNotExist(err) {
+		t.Fatalf("ValidateWithKernel must not create RuntimeDir, err=%v", err)
+	}
+	if _, err := os.Stat(layout.DataDir); !os.IsNotExist(err) {
+		t.Fatalf("ValidateWithKernel must not create DataDir, err=%v", err)
+	}
+
+	// 非可执行文件或目录必须拒绝
+	layout.MihomoBin = root
+	if err := ValidateWithKernel(context.Background(), layout, "mixed-port: 7890\n"); err == nil {
+		t.Fatal("expected directory MihomoBin rejected")
+	}
+
+	// 内核无输出直接非 0 退出时，错误消息必须保留底层 err 原因
+	silentFail := filepath.Join(root, "silent-fail")
+	_ = os.WriteFile(silentFail, []byte("#!/bin/sh\nexit 2\n"), 0755)
+	layout.MihomoBin = silentFail
+	err := ValidateWithKernel(context.Background(), layout, "mixed-port: 7890\n")
+	if err == nil || !strings.Contains(err.Error(), "exit status 2") {
+		t.Fatalf("expected underlying exit error included when output is empty, got %v", err)
 	}
 }
