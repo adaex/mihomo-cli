@@ -1,5 +1,13 @@
 # Changelog
 
+## [26.12.124] - 2026-12-11
+
+### 变更与加固
+
+- **JS 覆写运行时切回 Bun（按需调用）**：外部覆写脚本由 Python3 `.py` 切换为 `overwrite*.js` / `overwrite*.mjs`（`export default function (config, ctx)` 或 `export function main`），纯 YAML 覆写零外部依赖，仅目录中存在 JS 脚本时按需调用本机 `bun`（10 秒超时、`--no-env-file`、stdout 重定向保护 JSON 协议）
+- **精简 YAML 覆写语义**：移除 YAML 侧 `match:` 字段，静态规则/分组覆写直接用 YAML，按订阅动态筛选统一由 JS 脚本承载
+- **安全与可靠性加固**：`config --raw` 脱敏失败改为 fail-closed 直接报错（移除不完整文本行扫描兜底）；统一 28 个系统锁定键与 `tun` 受保护键校验与剥除；`doctor` 补充 JS 脚本 `bun` 就绪与大日志轮转检查；状态探测并发化并优化冷启动与下载回滚路径
+
 ## [26.12.122] - 2026-12-11
 
 ### 架构重构（Go 单二进制 + Homebrew 分发）

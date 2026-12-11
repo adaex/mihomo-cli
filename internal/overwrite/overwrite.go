@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -16,9 +17,49 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/adaex/mihomo-cli/internal/paths"
 )
 
 const scriptTimeout = 10 * time.Second
+
+// bunRunnerScript 通过 Bun 动态加载用户 JS/MJS 覆写脚本并经独立 0600 临时文件回传 JSON 协议，
+// 彻底隔离脚本内任意 console.log/debug/dir/table 或 stdout 输出，并统一捕获导入与运行异常。
+const bunRunnerScript = `import { pathToFileURL } from "node:url";
+
+const outPath = process.argv[2];
+try {
+  const input = JSON.parse(await Bun.stdin.text());
+  const mod = await import(pathToFileURL(process.argv[1]).href);
+  const fn = typeof mod.default === "function" ? mod.default : mod.main;
+  if (typeof fn !== "function") {
+    throw new Error("JS 覆写脚本必须导出默认函数（export default function）或 main 函数");
+  }
+  const warnings = [];
+  const res = await fn(input.config, {
+    subscription: input.subscription,
+    warn: (m) => warnings.push(String(m)),
+  });
+  let out;
+  if (res === undefined || res === null || res === false) {
+    out = { applied: false, warnings };
+  } else if (res === true) {
+    out = { applied: true, config: input.config, warnings };
+  } else if (typeof res === "object" && !Array.isArray(res)) {
+    out = { applied: true, config: res, warnings };
+  } else {
+    throw new Error("JS 覆写函数返回值必须是 true、配置对象或 false/null/undefined");
+  }
+  await Bun.write(outPath, JSON.stringify(out));
+} catch (err) {
+  const msg = err && typeof err.message === "string" && err.message ? err.message : String(err);
+  try {
+    await Bun.write(outPath, JSON.stringify({ error: msg }));
+  } catch {}
+  process.stderr.write(msg + "\n");
+  process.exit(1);
+}
+`
 
 // LockedConfigKeys 是受系统锁定的入站与控制面顶层键（连同 tls 段禁止由订阅或覆写修改）。
 var LockedConfigKeys = []string{
@@ -53,12 +94,12 @@ var LockedConfigKeys = []string{
 }
 
 var (
-	lockedKeySet   = toSet(LockedConfigKeys)
-	reYamlExt      = regexp.MustCompile(`^overwrite\..+\.ya?ml$`)
-	rePyExt        = regexp.MustCompile(`^overwrite\..+\.py$`)
-	reLegacyJS     = regexp.MustCompile(`^overwrite(?:\..+)?\.(?:m|c)?js$`)
-	reBadOpChars   = regexp.MustCompile(`[~<>!+]`)
-	reBadDomainChr = regexp.MustCompile(`[*?:/\s]`)
+	// ProtectedConfigKeys 包含全部 28 个入站/控制面锁定键及 tun，统一由覆写校验与配置构建剥除。
+	ProtectedConfigKeys = append(append([]string(nil), LockedConfigKeys...), "tun")
+	lockedKeySet        = toSet(LockedConfigKeys)
+	reYamlExt           = regexp.MustCompile(`^overwrite\..+\.ya?ml$`)
+	reJSExt             = regexp.MustCompile(`^overwrite\..+\.m?js$`)
+	reBadOpChars        = regexp.MustCompile(`[~<>!+]`)
 )
 
 func toSet(items []string) map[string]struct{} {
@@ -75,20 +116,14 @@ type Scope struct {
 	SubURL  string
 }
 
-// MatchRule 表示 YAML 覆写顶层的 match 作用域限定。
-type MatchRule struct {
-	Names      []string
-	URLDomains []string
-}
-
-// Entry 表示一个已加载且静态校验通过的覆写文件（Python 脚本或 YAML）。
+// Entry 表示一个已加载且静态校验通过的覆写文件（JS 脚本或 YAML）。
 type Entry struct {
-	Name    string
-	Path    string
-	Kind    string // "script" | "yaml"
-	Enabled bool
-	Match   *MatchRule
-	Data    map[string]any // YAML 解析后的内容（已剥离 match / enabled）
+	Name     string
+	Path     string
+	Kind     string // "script" | "yaml"
+	Enabled  bool
+	Data     map[string]any // YAML 解析后的内容（已剥离 enabled）
+	KeyOrder []string       // YAML 顶层键的文档声明顺序（保证合并确定性）
 }
 
 // BrokenEntry 表示解析或静态校验失败的覆写文件。
@@ -99,16 +134,15 @@ type BrokenEntry struct {
 
 // LoadResult 汇总目录中全部覆写文件的加载结果（诊断面不中断，合并面遇 Broken 硬失败）。
 type LoadResult struct {
-	OK          []Entry
-	Broken      []BrokenEntry
-	Typos       []string
-	LegacyJS    []string
+	OK     []Entry
+	Broken []BrokenEntry
+	Typos  []string
 }
 
 // ApplyReport 记录本次覆写应用的详细明细（供 status / config / start 使用）。
 type ApplyReport struct {
-	Applied    []string // 实际命中的文件（YAML 命中 match 且启用；Python 脚本返回 applied=true）
-	Ineligible []string // 未命中的文件（YAML match 未命中，或 Python 脚本返回 applied=false）
+	Applied    []string // 实际命中的文件（启用的 YAML，或返回 true/配置对象的 JS 脚本）
+	Ineligible []string // 未命中的 JS 脚本（返回 undefined/null/false）
 	Disabled   []string // YAML 中 enabled: false 的文件
 	Warnings   []string // 脚本警告与系统锁定键剥除提示
 }
@@ -165,7 +199,7 @@ func validateParsedKey(raw string, p parsedKey) error {
 // ShortName 剥离 overwrite. 前缀与扩展名（主文件显示「主文件」）。
 func ShortName(filename string) string {
 	s := filename
-	for _, ext := range []string{".yaml", ".yml", ".py"} {
+	for _, ext := range []string{".yaml", ".yml", ".mjs", ".js"} {
 		if strings.HasSuffix(s, ext) {
 			s = strings.TrimSuffix(s, ext)
 			break
@@ -182,31 +216,43 @@ func isYamlFile(name string) bool {
 	return name == "overwrite.yaml" || reYamlExt.MatchString(name)
 }
 
-func isPyFile(name string) bool {
-	return name == "overwrite.py" || rePyExt.MatchString(name)
+func isJSFile(name string) bool {
+	return name == "overwrite.js" || name == "overwrite.mjs" || reJSExt.MatchString(name)
 }
 
 func isTypoFile(name string) bool {
-	if isYamlFile(name) || isPyFile(name) {
+	if isYamlFile(name) || isJSFile(name) {
 		return false
 	}
 	low := strings.ToLower(name)
-	return low == "overwrite.yml" || isYamlFile(low) || isPyFile(low)
+	return low == "overwrite.yml" || low == "overwrite.cjs" || low == "overwrite.py" ||
+		(strings.HasPrefix(low, "overwrite.") && (strings.HasSuffix(low, ".cjs") || strings.HasSuffix(low, ".py"))) ||
+		isYamlFile(low) || isJSFile(low)
 }
 
 func sortKey(name string) string {
 	seg := "1"
-	if isPyFile(name) {
+	if isJSFile(name) {
 		seg = "0"
 	}
 	pri := "1"
-	if name == "overwrite.py" || name == "overwrite.yaml" {
+	if name == "overwrite.js" || name == "overwrite.mjs" || name == "overwrite.yaml" {
 		pri = "0"
 	}
 	return seg + pri + name
 }
 
-// LoadAll 扫描数据目录下的全部覆写文件（Python 脚本在前、YAML 在后，各段主文件优先+码点序）。
+// HasScript 返回已加载覆写中是否包含 JS 脚本。
+func (r LoadResult) HasScript() bool {
+	for _, e := range r.OK {
+		if e.Kind == "script" {
+			return true
+		}
+	}
+	return false
+}
+
+// LoadAll 扫描数据目录下的全部覆写文件（JS 脚本在前、YAML 在后，各段主文件优先+码点序）。
 func LoadAll(rootDir string) LoadResult {
 	var res LoadResult
 	dirEntries, err := os.ReadDir(rootDir)
@@ -221,10 +267,8 @@ func LoadAll(rootDir string) LoadResult {
 		}
 		name := de.Name()
 		switch {
-		case isPyFile(name) || isYamlFile(name):
+		case isJSFile(name) || isYamlFile(name):
 			matched = append(matched, name)
-		case reLegacyJS.MatchString(name):
-			res.LegacyJS = append(res.LegacyJS, name)
 		case isTypoFile(name):
 			res.Typos = append(res.Typos, name)
 		}
@@ -232,12 +276,11 @@ func LoadAll(rootDir string) LoadResult {
 	sort.Slice(matched, func(i, j int) bool {
 		return sortKey(matched[i]) < sortKey(matched[j])
 	})
-	sort.Strings(res.LegacyJS)
 	sort.Strings(res.Typos)
 
 	for _, name := range matched {
 		full := filepath.Join(rootDir, name)
-		if isPyFile(name) {
+		if isJSFile(name) {
 			res.OK = append(res.OK, Entry{
 				Name:    name,
 				Path:    full,
@@ -267,14 +310,22 @@ func loadYamlEntry(fullPath, name string) (Entry, bool, error) {
 		return Entry{}, true, nil
 	}
 
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return Entry{}, false, fmt.Errorf("覆写文件 %q YAML 解析失败：%v", name, err)
+	}
+	if doc.Kind == 0 || len(doc.Content) == 0 {
+		return Entry{}, true, nil
+	}
 	var parsed any
-	if err := yaml.Unmarshal(raw, &parsed); err != nil {
+	if err := doc.Decode(&parsed); err != nil {
 		return Entry{}, false, fmt.Errorf("覆写文件 %q YAML 解析失败：%v", name, err)
 	}
 	if parsed == nil {
 		return Entry{}, true, nil
 	}
-	m, ok := parsed.(map[string]any)
+	norm := NormalizeInPlace(parsed)
+	m, ok := norm.(map[string]any)
 	if !ok {
 		return Entry{}, false, fmt.Errorf("覆写文件 %q 顶层必须是映射（键值对）", name)
 	}
@@ -289,21 +340,16 @@ func loadYamlEntry(fullPath, name string) (Entry, bool, error) {
 		delete(m, "enabled")
 	}
 
-	var matchRule *MatchRule
-	if rawMatch, has := m["match"]; has {
-		mr, err := normalizeMatch(rawMatch, name)
-		if err != nil {
-			return Entry{}, false, err
-		}
-		matchRule = mr
-		delete(m, "match")
-	}
+	keyOrder := extractTopKeyOrder(&doc, m)
 
-	// 检查元数据近失写法及操作符静态规则
-	for rawKey := range m {
-		norm := parseOverrideKey(strings.ToLower(strings.TrimSpace(rawKey))).Key
-		if norm != rawKey && (norm == "match" || norm == "enabled") {
-			return Entry{}, false, fmt.Errorf("覆写文件 %q 中的 %q 疑似元数据键 %s（须精确小写且不带操作符）", name, rawKey, norm)
+	// 按声明顺序检查元数据近失写法、已移除的 match 键及操作符静态规则
+	for _, rawKey := range keyOrder {
+		normKey := parseOverrideKey(strings.ToLower(strings.TrimSpace(rawKey))).Key
+		if normKey == "match" {
+			return Entry{}, false, fmt.Errorf("覆写文件 %q 使用了已移除的顶层 match 键，请改用 JS 覆写脚本（overwrite*.mjs / overwrite*.js）按订阅筛选", name)
+		}
+		if normKey != rawKey && normKey == "enabled" {
+			return Entry{}, false, fmt.Errorf("覆写文件 %q 中的 %q 疑似元数据键 enabled（须精确小写且不带操作符）", name, rawKey)
 		}
 		pk := parseOverrideKey(rawKey)
 		if err := validateParsedKey(rawKey, pk); err != nil {
@@ -312,13 +358,27 @@ func loadYamlEntry(fullPath, name string) (Entry, bool, error) {
 	}
 
 	return Entry{
-		Name:    name,
-		Path:    fullPath,
-		Kind:    "yaml",
-		Enabled: enabled,
-		Match:   matchRule,
-		Data:    m,
+		Name:     name,
+		Path:     fullPath,
+		Kind:     "yaml",
+		Enabled:  enabled,
+		Data:     m,
+		KeyOrder: keyOrder,
 	}, false, nil
+}
+
+func extractTopKeyOrder(doc *yaml.Node, m map[string]any) []string {
+	var rawKeys []string
+	if doc != nil && doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 {
+		root := doc.Content[0]
+		if root.Kind == yaml.MappingNode {
+			rawKeys = make([]string, 0, len(root.Content)/2)
+			for i := 0; i+1 < len(root.Content); i += 2 {
+				rawKeys = append(rawKeys, root.Content[i].Value)
+			}
+		}
+	}
+	return resolveMergeKeys(m, rawKeys)
 }
 
 func isBlankYaml(content string) bool {
@@ -331,84 +391,6 @@ func isBlankYaml(content string) bool {
 	return true
 }
 
-func normalizeMatch(raw any, fileName string) (*MatchRule, error) {
-	if raw == nil {
-		return nil, fmt.Errorf("覆写文件 %q 的 match 为空（检查缩进）", fileName)
-	}
-	m, ok := raw.(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("覆写文件 %q 的 match 必须是对象（name / url-domain）", fileName)
-	}
-	rule := &MatchRule{}
-	for k, v := range m {
-		vals, err := toStringSlice(v)
-		if err != nil || len(vals) == 0 {
-			return nil, fmt.Errorf("覆写文件 %q 的 match.%s 无有效字符串值", fileName, k)
-		}
-		switch k {
-		case "name":
-			for _, pat := range vals {
-				if !isValidNamePattern(pat) {
-					return nil, fmt.Errorf("覆写文件 %q 的 match.name 通配 %q 不受支持（仅支持前缀 foo* 或后缀 *bar）", fileName, pat)
-				}
-			}
-			rule.Names = vals
-		case "url-domain":
-			for _, dom := range vals {
-				if reBadDomainChr.MatchString(dom) {
-					return nil, fmt.Errorf("覆写文件 %q 的 match.url-domain 只要裸域名（当前 %q）", fileName, dom)
-				}
-			}
-			rule.URLDomains = vals
-		default:
-			return nil, fmt.Errorf("覆写文件 %q 的 match 含未知键 %q（仅支持 name / url-domain）", fileName, k)
-		}
-	}
-	if len(rule.Names) == 0 && len(rule.URLDomains) == 0 {
-		return nil, fmt.Errorf("覆写文件 %q 的 match 没有任何有效条件", fileName)
-	}
-	return rule, nil
-}
-
-func toStringSlice(v any) ([]string, error) {
-	switch x := v.(type) {
-	case string:
-		t := strings.TrimSpace(x)
-		if t == "" {
-			return nil, nil
-		}
-		return []string{t}, nil
-	case []any:
-		var out []string
-		for _, item := range x {
-			s, ok := item.(string)
-			if !ok {
-				continue
-			}
-			if t := strings.TrimSpace(s); t != "" {
-				out = append(out, t)
-			}
-		}
-		return out, nil
-	default:
-		return nil, errors.New("not string or slice")
-	}
-}
-
-func isValidNamePattern(v string) bool {
-	if v == "*" || strings.Contains(v, "?") {
-		return false
-	}
-	idx := strings.IndexByte(v, '*')
-	if idx == -1 {
-		return true
-	}
-	if strings.IndexByte(v[idx+1:], '*') != -1 {
-		return false
-	}
-	return idx == 0 || idx == len(v)-1
-}
-
 // HostFromURL 提取订阅 URL 的小写 hostname。
 func HostFromURL(rawURL string) string {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
@@ -418,71 +400,7 @@ func HostFromURL(rawURL string) string {
 	return strings.ToLower(u.Hostname())
 }
 
-// MatchesScope 判断 MatchRule 是否命中给定订阅上下文（fail-closed）。
-func MatchesScope(rule *MatchRule, scope Scope) bool {
-	if rule == nil {
-		return true
-	}
-	if len(rule.Names) > 0 {
-		if scope.SubName == "" {
-			return false
-		}
-		hit := false
-		ln := strings.ToLower(scope.SubName)
-		for _, pat := range rule.Names {
-			lp := strings.ToLower(pat)
-			switch {
-			case strings.HasPrefix(lp, "*"):
-				hit = strings.HasSuffix(ln, lp[1:])
-			case strings.HasSuffix(lp, "*"):
-				hit = strings.HasPrefix(ln, lp[:len(lp)-1])
-			default:
-				hit = ln == lp
-			}
-			if hit {
-				break
-			}
-		}
-		if !hit {
-			return false
-		}
-	}
-	if len(rule.URLDomains) > 0 {
-		host := HostFromURL(scope.SubURL)
-		if host == "" {
-			return false
-		}
-		hit := false
-		for _, d := range rule.URLDomains {
-			ld := strings.ToLower(d)
-			if host == ld || strings.HasSuffix(host, "."+ld) {
-				hit = true
-				break
-			}
-		}
-		if !hit {
-			return false
-		}
-	}
-	return true
-}
-
-// SummarizeMatch 生成单行可读作用域描述。
-func SummarizeMatch(rule *MatchRule) string {
-	if rule == nil {
-		return ""
-	}
-	var parts []string
-	if len(rule.Names) > 0 {
-		parts = append(parts, "name="+strings.Join(rule.Names, "/"))
-	}
-	if len(rule.URLDomains) > 0 {
-		parts = append(parts, "url-domain="+strings.Join(rule.URLDomains, "/"))
-	}
-	return strings.Join(parts, ", ")
-}
-
-type pyScriptInput struct {
+type jsScriptInput struct {
 	Config       map[string]any `json:"config"`
 	Subscription struct {
 		Name string `json:"name"`
@@ -491,62 +409,109 @@ type pyScriptInput struct {
 	} `json:"subscription"`
 }
 
-type pyScriptOutput struct {
+type jsScriptOutput struct {
 	Applied  bool           `json:"applied"`
 	Config   map[string]any `json:"config"`
 	Warnings []string       `json:"warnings"`
+	Error    string         `json:"error"`
 }
 
-func runPythonScript(ctx context.Context, scriptPath string, cfg map[string]any, scope Scope) (*pyScriptOutput, error) {
-	var in pyScriptInput
+func minimalScriptEnv() []string {
+	var env []string
+	for _, key := range []string{"PATH", "HOME", "TMPDIR", "BUN_INSTALL"} {
+		if v, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+v)
+		}
+	}
+	return env
+}
+
+func marshalScriptPayload(cfg map[string]any, scope Scope) ([]byte, error) {
+	var in jsScriptInput
 	in.Config = cfg
 	in.Subscription.Name = scope.SubName
 	in.Subscription.URL = scope.SubURL
 	in.Subscription.Host = HostFromURL(scope.SubURL)
+	return json.Marshal(in)
+}
 
-	payload, err := json.Marshal(in)
-	if err != nil {
-		return nil, err
+func runJSScript(ctx context.Context, bunBin, scriptPath string, payload []byte) (*jsScriptOutput, error) {
+	if bunBin == "" || !paths.IsExecutableFile(bunBin) {
+		return nil, errors.New("未找到 bun 运行时，无法执行 JS 覆写脚本（请先运行：brew install bun）")
 	}
+
+	outFile, err := os.CreateTemp("", "mihomo-cli-ow-*.json")
+	if err != nil {
+		return nil, fmt.Errorf("创建脚本协议临时文件失败：%w", err)
+	}
+	outPath := outFile.Name()
+	_ = outFile.Chmod(0600)
+	_ = outFile.Close()
+	defer os.Remove(outPath)
 
 	c, cancel := context.WithTimeout(ctx, scriptTimeout)
 	defer cancel()
 
-	pythonBin := "/usr/bin/python3"
-	if _, err := os.Stat(pythonBin); err != nil {
-		if p, err := exec.LookPath("python3"); err == nil {
-			pythonBin = p
-		}
-	}
-
-	cmd := exec.CommandContext(c, pythonBin, "-I", scriptPath)
+	// --no-env-file --config=/dev/null 与固定 cmd.Dir 彻底隔离调用者当前目录的 .env / bunfig.toml
+	cmd := exec.CommandContext(c, bunBin, "--no-env-file", "--config=/dev/null", "-e", bunRunnerScript, scriptPath, outPath)
+	cmd.Dir = filepath.Dir(scriptPath)
+	cmd.Env = minimalScriptEnv()
 	cmd.Stdin = bytes.NewReader(payload)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
+	var stderr bytes.Buffer
+	cmd.Stdout = &stderr
 	cmd.Stderr = &stderr
 
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = err.Error()
-		}
-		return nil, fmt.Errorf("脚本执行失败：%s", firstLine(msg))
+	runErr := cmd.Run()
+	if runErr != nil && errors.Is(c.Err(), context.DeadlineExceeded) {
+		return nil, fmt.Errorf("脚本执行超时（超过 %v）", scriptTimeout)
 	}
 
-	var out pyScriptOutput
-	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+	rawOut, readErr := os.ReadFile(outPath)
+	if runErr != nil {
+		if readErr == nil && len(bytes.TrimSpace(rawOut)) > 0 {
+			var errObj jsScriptOutput
+			if json.Unmarshal(rawOut, &errObj) == nil && strings.TrimSpace(errObj.Error) != "" {
+				return nil, fmt.Errorf("脚本执行失败：%s", firstLine(errObj.Error))
+			}
+		}
+		return nil, fmt.Errorf("脚本执行失败：%s", extractErrorSummary(stderr.String(), runErr))
+	}
+	if readErr != nil || len(bytes.TrimSpace(rawOut)) == 0 {
+		return nil, errors.New("脚本未输出协议结果")
+	}
+
+	var out jsScriptOutput
+	dec := json.NewDecoder(bytes.NewReader(rawOut))
+	dec.UseNumber()
+	if err := dec.Decode(&out); err != nil {
 		return nil, fmt.Errorf("脚本输出不是合法 JSON：%v", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, errors.New("脚本输出包含多余尾随内容")
+	}
+	if strings.TrimSpace(out.Error) != "" {
+		return nil, fmt.Errorf("脚本执行失败：%s", firstLine(out.Error))
 	}
 	if out.Applied && out.Config == nil {
 		return nil, errors.New("脚本返回 applied=true 但缺少 config 对象")
 	}
+	if out.Config != nil {
+		if norm, ok := NormalizeInPlace(out.Config).(map[string]any); ok {
+			out.Config = norm
+		}
+	}
 	return &out, nil
 }
 
-// Apply 按序应用覆写列表（Python 脚本在前、YAML 在后），返回新配置与详细报告。
-func Apply(ctx context.Context, base map[string]any, entries []Entry, scope Scope) (map[string]any, ApplyReport, error) {
-	result := cloneMap(base)
-	var report ApplyReport
+// Apply 按序应用覆写列表（JS 脚本在前、YAML 在后），返回新配置与详细报告。
+func Apply(ctx context.Context, bunBin string, base map[string]any, entries []Entry, scope Scope) (map[string]any, ApplyReport, error) {
+	result := deepCloneMap(base)
+	var (
+		report        ApplyReport
+		cachedSnap    map[string][]byte
+		cachedPayload []byte
+	)
 
 	for _, entry := range entries {
 		if entry.Kind == "yaml" {
@@ -554,28 +519,32 @@ func Apply(ctx context.Context, base map[string]any, entries []Entry, scope Scop
 				report.Disabled = append(report.Disabled, entry.Name)
 				continue
 			}
-			if !MatchesScope(entry.Match, scope) {
-				report.Ineligible = append(report.Ineligible, entry.Name)
-				continue
-			}
-			// 记录 YAML 引用的系统锁定键（后续由 config 统一剥除）
-			if locked := referencedLockedKeys(entry.Data); len(locked) > 0 {
-				report.Warnings = append(report.Warnings, fmt.Sprintf("覆写文件 %s 中的系统锁定键已忽略：%s", entry.Name, strings.Join(locked, ", ")))
-			}
-			merged, err := mergeLevel(result, entry.Data, true)
-			if err != nil {
+			locked, hasTun := referencedProtectedKeys(entry.Data)
+			appendProtectedWarnings(&report.Warnings, "覆写文件", entry.Name, locked, hasTun)
+			if err := mergeLevelInPlace(result, entry.Data, entry.KeyOrder, true); err != nil {
 				return nil, report, fmt.Errorf("覆写文件 %q 合并失败：%w", entry.Name, err)
 			}
-			result = merged
 			report.Applied = append(report.Applied, entry.Name)
+			cachedSnap, cachedPayload = nil, nil
 			continue
 		}
 
-		// Python 外部脚本钩子
-		beforeSnap := snapshotLocked(result)
-		out, err := runPythonScript(ctx, entry.Path, result, scope)
+		// JS 外部脚本钩子（Bun 运行时）；前序脚本未命中时复用快照与序列化载荷
+		if cachedSnap == nil {
+			cachedSnap = snapshotProtected(result)
+		}
+		if cachedPayload == nil {
+			var err error
+			if cachedPayload, err = marshalScriptPayload(result, scope); err != nil {
+				return nil, report, fmt.Errorf("覆写脚本 %q：%w", entry.Name, err)
+			}
+		}
+		out, err := runJSScript(ctx, bunBin, entry.Path, cachedPayload)
 		if err != nil {
 			return nil, report, fmt.Errorf("覆写脚本 %q：%w", entry.Name, err)
+		}
+		for _, w := range out.Warnings {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("%s（脚本 %s）", w, entry.Name))
 		}
 		if !out.Applied {
 			report.Ineligible = append(report.Ineligible, entry.Name)
@@ -583,139 +552,252 @@ func Apply(ctx context.Context, base map[string]any, entries []Entry, scope Scop
 		}
 		result = out.Config
 		report.Applied = append(report.Applied, entry.Name)
-		for _, w := range out.Warnings {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("%s（脚本 %s）", w, entry.Name))
-		}
-		if changed := diffLocked(beforeSnap, result); len(changed) > 0 {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("覆写脚本 %s 中的系统锁定键已忽略：%s", entry.Name, strings.Join(changed, ", ")))
-		}
+		locked, tunChanged := diffProtected(cachedSnap, result)
+		appendProtectedWarnings(&report.Warnings, "覆写脚本", entry.Name, locked, tunChanged)
+		cachedSnap, cachedPayload = nil, nil
 	}
 
 	return result, report, nil
 }
 
-func mergeLevel(target, override map[string]any, parseOps bool) (map[string]any, error) {
-	res := cloneMap(target)
-	for rawKey, val := range override {
+// mergeLevelInPlace 就地合并覆写映射到已独占的 target 中，仅对来自 override 的值深拷贝防止污染 Entry.Data。
+func mergeLevelInPlace(target, override map[string]any, keyOrder []string, parseOps bool) error {
+	orderedKeys := resolveMergeKeys(override, keyOrder)
+	for _, rawKey := range orderedKeys {
+		val := override[rawKey]
 		key := rawKey
 		var pk parsedKey
 		if parseOps {
 			pk = parseOverrideKey(rawKey)
 			if err := validateParsedKey(rawKey, pk); err != nil {
-				return nil, err
+				return err
 			}
 			key = pk.Key
 		}
 
-		existing, exists := res[key]
+		existing, exists := target[key]
 		if pk.ArrayPrepend || pk.ArrayAppend {
+			if val == nil {
+				continue
+			}
 			var existSlice []any
 			if exists && existing != nil {
 				s, ok := existing.([]any)
 				if !ok {
-					return nil, fmt.Errorf("覆写键 %q 使用了数组拼接，但 %q 当前不是数组", rawKey, key)
+					return fmt.Errorf("覆写键 %q 使用了数组拼接，但 %q 当前不是数组", rawKey, key)
 				}
 				existSlice = s
 			}
 			var addSlice []any
 			if s, ok := val.([]any); ok {
-				addSlice = s
+				addSlice = deepCloneSlice(s)
 			} else {
-				addSlice = []any{val}
+				addSlice = []any{DeepClone(val)}
 			}
+			combined := make([]any, 0, len(addSlice)+len(existSlice))
 			if pk.ArrayPrepend {
-				combined := make([]any, 0, len(addSlice)+len(existSlice))
 				combined = append(combined, addSlice...)
 				combined = append(combined, existSlice...)
-				res[key] = combined
 			} else {
-				combined := make([]any, 0, len(existSlice)+len(addSlice))
 				combined = append(combined, existSlice...)
 				combined = append(combined, addSlice...)
-				res[key] = combined
 			}
+			target[key] = combined
 			continue
 		}
 
 		if pk.ForceOverwrite {
-			res[key] = val
+			target[key] = DeepClone(val)
 			continue
 		}
 
 		if valMap, ok1 := val.(map[string]any); ok1 {
 			if existMap, ok2 := existing.(map[string]any); ok2 {
-				merged, err := mergeLevel(existMap, valMap, false)
-				if err != nil {
-					return nil, err
+				if err := mergeLevelInPlace(existMap, valMap, nil, false); err != nil {
+					return err
 				}
-				res[key] = merged
 				continue
 			}
 		}
 
-		res[key] = val
+		target[key] = DeepClone(val)
 	}
-	return res, nil
+	return nil
 }
 
-func referencedLockedKeys(m map[string]any) []string {
-	seen := make(map[string]struct{})
-	var out []string
-	for rawKey := range m {
-		k := parseOverrideKey(rawKey).Key
-		if _, ok := lockedKeySet[k]; ok {
-			if _, dup := seen[k]; !dup {
-				seen[k] = struct{}{}
-				out = append(out, k)
-			}
+func resolveMergeKeys(m map[string]any, preferred []string) []string {
+	out := make([]string, 0, len(m))
+	seen := make(map[string]struct{}, len(m))
+	for _, k := range preferred {
+		if _, ok := m[k]; !ok {
+			continue
+		}
+		if _, dup := seen[k]; !dup {
+			seen[k] = struct{}{}
+			out = append(out, k)
 		}
 	}
-	sort.Strings(out)
+	if len(out) < len(m) {
+		rest := make([]string, 0, len(m)-len(out))
+		for k := range m {
+			if _, dup := seen[k]; !dup {
+				rest = append(rest, k)
+			}
+		}
+		sort.Strings(rest)
+		out = append(out, rest...)
+	}
 	return out
 }
 
-func snapshotLocked(m map[string]any) map[string][]byte {
-	snap := make(map[string][]byte)
-	for _, k := range LockedConfigKeys {
-		if v, ok := m[k]; ok {
-			if raw, err := json.Marshal(v); err == nil {
-				snap[k] = raw
+func marshalKey(m map[string]any, key string) ([]byte, bool) {
+	v, ok := m[key]
+	if !ok {
+		return nil, false
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
+}
+
+func referencedProtectedKeys(m map[string]any) (locked []string, hasTun bool) {
+	seen := make(map[string]struct{})
+	for rawKey := range m {
+		k := parseOverrideKey(rawKey).Key
+		if k == "tun" {
+			hasTun = true
+			continue
+		}
+		if _, ok := lockedKeySet[k]; ok {
+			if _, dup := seen[k]; !dup {
+				seen[k] = struct{}{}
+				locked = append(locked, k)
 			}
+		}
+	}
+	sort.Strings(locked)
+	return locked, hasTun
+}
+
+func snapshotProtected(m map[string]any) map[string][]byte {
+	snap := make(map[string][]byte)
+	for _, k := range ProtectedConfigKeys {
+		if raw, ok := marshalKey(m, k); ok {
+			snap[k] = raw
 		}
 	}
 	return snap
 }
 
-func diffLocked(before map[string][]byte, after map[string]any) []string {
-	var changed []string
-	for _, k := range LockedConfigKeys {
-		aVal, has := after[k]
+func diffProtected(before map[string][]byte, after map[string]any) (locked []string, tunChanged bool) {
+	for _, k := range ProtectedConfigKeys {
+		aRaw, has := marshalKey(after, k)
 		if !has {
 			continue
 		}
 		bRaw, had := before[k]
-		aRaw, err := json.Marshal(aVal)
-		if err != nil {
-			continue
-		}
 		if !had || !bytes.Equal(bRaw, aRaw) {
-			changed = append(changed, k)
+			if k == "tun" {
+				tunChanged = true
+			} else {
+				locked = append(locked, k)
+			}
 		}
 	}
-	return changed
+	return locked, tunChanged
 }
 
-func cloneMap(src map[string]any) map[string]any {
+func appendProtectedWarnings(warnings *[]string, kindLabel, name string, locked []string, hasTun bool) {
+	if len(locked) > 0 {
+		*warnings = append(*warnings, fmt.Sprintf("%s %s 中的系统锁定键已忽略：%s", kindLabel, name, strings.Join(locked, ", ")))
+	}
+	if hasTun {
+		*warnings = append(*warnings, fmt.Sprintf("%s %s 中的 tun 配置已忽略（mihomo-cli 仅支持 Mixed 模式）", kindLabel, name))
+	}
+}
+
+// NormalizeInPlace 递归就地将独占解码树中的 map[any]any 规整为 map[string]any，并将 json.Number 优先还原为精确 int64。
+func NormalizeInPlace(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			x[k] = NormalizeInPlace(val)
+		}
+		return x
+	case map[any]any:
+		dst := make(map[string]any, len(x))
+		for k, val := range x {
+			dst[fmt.Sprint(k)] = NormalizeInPlace(val)
+		}
+		return dst
+	case []any:
+		for i, item := range x {
+			x[i] = NormalizeInPlace(item)
+		}
+		return x
+	case json.Number:
+		if i, err := x.Int64(); err == nil {
+			return i
+		}
+		if f, err := x.Float64(); err == nil {
+			return f
+		}
+		return x.String()
+	default:
+		return v
+	}
+}
+
+// DeepClone 递归深拷贝由 map/slice 构成的配置树，避免合并或修改默认值时共享底层引用。
+func DeepClone(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		return deepCloneMap(x)
+	case []any:
+		return deepCloneSlice(x)
+	default:
+		return v
+	}
+}
+
+func deepCloneMap(src map[string]any) map[string]any {
+	if src == nil {
+		return make(map[string]any)
+	}
 	dst := make(map[string]any, len(src))
 	for k, v := range src {
-		dst[k] = v
+		dst[k] = DeepClone(v)
+	}
+	return dst
+}
+
+func deepCloneSlice(src []any) []any {
+	dst := make([]any, len(src))
+	for i, item := range src {
+		dst[i] = DeepClone(item)
 	}
 	return dst
 }
 
 func firstLine(s string) string {
+	s = strings.TrimSpace(s)
 	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
 		return strings.TrimSpace(s[:idx])
 	}
-	return strings.TrimSpace(s)
+	return s
+}
+
+func extractErrorSummary(stderr string, fallback error) string {
+	for _, line := range strings.Split(stderr, "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "error:") || strings.HasPrefix(t, "SyntaxError:") || strings.HasPrefix(t, "ReferenceError:") || strings.HasPrefix(t, "TypeError:") {
+			return t
+		}
+	}
+	if msg := firstLine(stderr); msg != "" {
+		return msg
+	}
+	return fallback.Error()
 }

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/adaex/mihomo-cli/internal/config"
@@ -32,11 +33,19 @@ var uiURLs = map[string]string{
 	"yacd": "https://yacd.metacubex.one",
 }
 
-// App 封装 CLI 入口上下文（便于测试重定向输出）。
+// App 封装 CLI 入口上下文（便于测试重定向输出与注入信号上下文）。
 type App struct {
 	Version string
+	Ctx     context.Context
 	Out     io.Writer
 	ErrOut  io.Writer
+}
+
+func (a *App) ctx() context.Context {
+	if a.Ctx != nil {
+		return a.Ctx
+	}
+	return context.Background()
 }
 
 func (a *App) out() io.Writer {
@@ -51,6 +60,23 @@ func (a *App) errOut() io.Writer {
 		return a.ErrOut
 	}
 	return os.Stderr
+}
+
+func isHelpArg(args []string) bool {
+	return len(args) == 1 && (args[0] == "-h" || args[0] == "--help")
+}
+
+// checkNoArgs 统一处理无参子命令的 -h/--help 与多余参数校验。
+func (a *App) checkNoArgs(args []string, usage string) (handled bool, rc int) {
+	if len(args) == 0 {
+		return false, 0
+	}
+	if isHelpArg(args) {
+		fmt.Fprintln(a.out(), usage)
+		return true, 0
+	}
+	fmt.Fprintf(a.errOut(), "错误：多余参数 %v\n", args)
+	return true, 2
 }
 
 // Run 解析并执行命令行参数，返回进程退出码。
@@ -75,7 +101,7 @@ func (a *App) Run(args []string) int {
 		return 1
 	}
 
-	ctx := context.Background()
+	ctx := a.ctx()
 	switch args[0] {
 	case "start":
 		return a.cmdStart(ctx, layout, args[1:])
@@ -113,7 +139,7 @@ func (a *App) printHelp() {
   mh sub [list|add|rm|update|use]  管理订阅（默认 list）
   mh use <名称>                 切换当前订阅（服务运行时自动热重载）
   mh config [--raw]             构建并校验最终配置（--raw 输出脱敏 YAML）
-  mh ow [list|on|off]           管理覆写文件（overwrite*.py / overwrite*.yaml）
+  mh ow [list|on|off]           管理覆写文件（overwrite*.js / overwrite*.mjs / overwrite*.yaml）
   mh logs [-n <行数>] [-f]      查看或实时跟踪服务日志
   mh ui [zash|dash|yacd]        显示 Web 面板链接与控制器信息
   mh doctor                     全面自检内核、配置、端口、覆写与服务状态
@@ -162,10 +188,14 @@ func (a *App) cmdStart(ctx context.Context, layout paths.Layout, args []string) 
 	// 订阅过期或尚未缓存时尝试自动更新（超时自动回退本地缓存）
 	cache := settings.LoadCache(layout)
 	_, rawErr := os.Stat(layout.SubRawPath(active.Name))
-	needDownload := rawErr != nil || (!skipUpdate && settings.IsStale(cache[active.Name], time.Now()))
+	needDownload := rawErr != nil || (!skipUpdate && settings.NeedsAutoUpdate(cache[active.Name], time.Now()))
 	if needDownload {
 		if dl, err := sub.Download(ctx, active.URL, mixedPort, autoUpdateTimeout); err == nil {
 			if err := sub.SaveDownloaded(layout, active.Name, dl); err != nil {
+				if rawErr != nil {
+					fmt.Fprintf(a.errOut(), "错误：保存订阅缓存失败：%v\n", err)
+					return 1
+				}
 				fmt.Fprintf(a.errOut(), "警告：保存订阅缓存失败：%v\n", err)
 			}
 		} else if rawErr != nil {
@@ -186,8 +216,7 @@ func (a *App) applyConfigAndReload(ctx context.Context, layout paths.Layout, st 
 		return 1
 	}
 	if onlyIfRunning {
-		state := service.GetState(ctx, layout, mixedPort, ctrlPort)
-		if !state.Running {
+		if loaded, pid := service.IsLoaded(ctx, layout); !loaded || pid <= 0 {
 			return 0
 		}
 	}
@@ -207,6 +236,10 @@ func (a *App) applyConfigAndReload(ctx context.Context, layout paths.Layout, st 
 		fmt.Fprintf(a.errOut(), "警告：%s\n", w)
 	}
 
+	if err := layout.EnsureDirs(); err != nil {
+		fmt.Fprintf(a.errOut(), "错误：初始化数据目录失败：%v\n", err)
+		return 1
+	}
 	if err := config.ValidateWithKernel(ctx, layout, built.YAML); err != nil {
 		fmt.Fprintf(a.errOut(), "错误：%v\n", err)
 		return 1
@@ -231,13 +264,8 @@ func (a *App) applyConfigAndReload(ctx context.Context, layout paths.Layout, st 
 }
 
 func (a *App) cmdStop(ctx context.Context, layout paths.Layout, args []string) int {
-	if len(args) > 0 {
-		if args[0] == "-h" || args[0] == "--help" {
-			fmt.Fprintln(a.out(), "用法：mh stop")
-			return 0
-		}
-		fmt.Fprintf(a.errOut(), "错误：多余参数 %v\n", args)
-		return 2
+	if handled, rc := a.checkNoArgs(args, "用法：mh stop"); handled {
+		return rc
 	}
 
 	lock, err := paths.AcquireLock(layout.LockFile, lockTimeout)
@@ -277,31 +305,26 @@ func (a *App) cmdStatus(ctx context.Context, layout paths.Layout, args []string)
 			mixedPort, ctrlPort = mp, cp
 		}
 	}
-	state := service.GetState(ctx, layout, mixedPort, ctrlPort)
 	active := st.ActiveSub()
 	cache := settings.LoadCache(layout)
 
-	// 评估覆写状态（包括 Python 脚本实际 applied 精确命中态）
-	loaded := overwrite.LoadAll(layout.RootDir)
-	var owApplied, owIneligible, owDisabled []string
-	var owErrors []string
-	for _, b := range loaded.Broken {
-		owErrors = append(owErrors, b.Name+": "+b.Message)
-	}
-	if st.IsOverwriteEnabled() && active != nil {
-		if raw, err := sub.ReadRaw(layout, active.Name); err == nil {
-			if cfg, err := config.ParseYAML(raw, "订阅"); err == nil {
-				_, rep, err := overwrite.Apply(ctx, cfg, loaded.OK, overwrite.Scope{SubName: active.Name, SubURL: active.URL})
-				if err != nil {
-					owErrors = append(owErrors, err.Error())
-				} else {
-					owApplied = rep.Applied
-					owIneligible = rep.Ineligible
-					owDisabled = rep.Disabled
-				}
-			}
-		}
-	}
+	var (
+		state                                     service.State
+		owApplied, owIneligible, owDisabled, owErrors []string
+		owPending                                 int
+		wg                                        sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		state = service.GetState(ctx, layout, mixedPort, ctrlPort)
+	}()
+	go func() {
+		defer wg.Done()
+		// 评估覆写状态（包括 JS 脚本实际 applied 精确命中态，与 Build 共享预处理流程）
+		owApplied, owIneligible, owDisabled, owErrors, owPending = evaluateStatusOverwrites(ctx, layout, st, active)
+	}()
+	wg.Wait()
 
 	if asJSON {
 		outObj := map[string]any{
@@ -322,6 +345,9 @@ func (a *App) cmdStatus(ctx context.Context, layout paths.Layout, args []string)
 			},
 			"log_file": layout.LogFile,
 		}
+		if stErr != nil {
+			outObj["settings_error"] = stErr.Error()
+		}
 		if active != nil {
 			outObj["active_sub"] = active.Name
 		}
@@ -330,9 +356,14 @@ func (a *App) cmdStatus(ctx context.Context, layout paths.Layout, args []string)
 		return 0
 	}
 
+	if stErr != nil {
+		fmt.Fprintf(a.errOut(), "警告：settings.json 异常：%v\n", stErr)
+	}
 	statusText := "已停止"
 	if state.Running {
 		statusText = fmt.Sprintf("运行中（PID %d，%s）", state.PID, layout.ServiceLabel)
+	} else if state.MixedReady || state.CtrlReady {
+		statusText = "已停止（检测到端口被其他进程占用）"
 	}
 	fmt.Fprintf(a.out(), "服务：%s\n", statusText)
 	if state.KernelVersion != "" {
@@ -366,6 +397,9 @@ func (a *App) cmdStatus(ctx context.Context, layout paths.Layout, args []string)
 			}
 			parts = append(parts, strings.Join(short, ", "))
 		}
+		if owPending > 0 {
+			parts = append(parts, fmt.Sprintf("%d 个待评估（缺少有效订阅缓存）", owPending))
+		}
 		if len(owIneligible) > 0 {
 			parts = append(parts, fmt.Sprintf("%d 个不适用", len(owIneligible)))
 		}
@@ -392,11 +426,49 @@ func readyLabel(ok bool) string {
 	return "未听"
 }
 
+func evaluateStatusOverwrites(ctx context.Context, layout paths.Layout, st *settings.Settings, active *settings.Subscription) (applied, ineligible, disabled, errs []string, pending int) {
+	applied = []string{}
+	ineligible = []string{}
+	disabled = []string{}
+	errs = []string{}
+
+	loaded := overwrite.LoadAll(layout.RootDir)
+	for _, b := range loaded.Broken {
+		errs = append(errs, b.Name+": "+b.Message)
+	}
+	if !st.IsOverwriteEnabled() {
+		return applied, ineligible, disabled, errs, 0
+	}
+	if active != nil {
+		if raw, err := sub.ReadRaw(layout, active.Name); err == nil {
+			rep, err := config.EvaluateOverwrites(ctx, layout, raw, loaded, overwrite.Scope{SubName: active.Name, SubURL: active.URL})
+			if err != nil {
+				errs = append(errs, err.Error())
+				return applied, ineligible, disabled, errs, 0
+			}
+			applied = append(applied, rep.Applied...)
+			ineligible = append(ineligible, rep.Ineligible...)
+			disabled = append(disabled, rep.Disabled...)
+			return applied, ineligible, disabled, errs, 0
+		}
+	}
+	for _, e := range loaded.OK {
+		if !e.Enabled {
+			disabled = append(disabled, e.Name)
+		} else {
+			pending++
+		}
+	}
+	return applied, ineligible, disabled, errs, pending
+}
+
 func (a *App) cmdSub(ctx context.Context, layout paths.Layout, args []string) int {
-	if len(args) == 0 || args[0] == "list" || args[0] == "ls" {
-		return a.cmdSubList(layout)
+	if len(args) == 0 {
+		return a.cmdSubList(layout, nil)
 	}
 	switch args[0] {
+	case "list", "ls":
+		return a.cmdSubList(layout, args[1:])
 	case "-h", "--help":
 		fmt.Fprint(a.out(), `用法：
   mh sub [list]              列出所有订阅
@@ -420,7 +492,10 @@ func (a *App) cmdSub(ctx context.Context, layout paths.Layout, args []string) in
 	}
 }
 
-func (a *App) cmdSubList(layout paths.Layout) int {
+func (a *App) cmdSubList(layout paths.Layout, args []string) int {
+	if handled, rc := a.checkNoArgs(args, "用法：mh sub [list]"); handled {
+		return rc
+	}
 	st, err := settings.Load(layout)
 	if err != nil {
 		fmt.Fprintf(a.errOut(), "错误：%v\n", err)
@@ -449,6 +524,10 @@ func (a *App) cmdSubList(layout paths.Layout) int {
 }
 
 func (a *App) cmdSubAdd(ctx context.Context, layout paths.Layout, args []string) int {
+	if isHelpArg(args) {
+		fmt.Fprintln(a.out(), "用法：mh sub add <url> [名称]")
+		return 0
+	}
 	if len(args) < 1 || len(args) > 2 {
 		fmt.Fprintln(a.errOut(), "用法：mh sub add <url> [名称]")
 		return 2
@@ -502,6 +581,8 @@ func (a *App) cmdSubAdd(ctx context.Context, layout paths.Layout, args []string)
 		st.ActiveSubscription = name
 	}
 	if err := settings.Save(layout, st); err != nil {
+		// settings.json 写盘失败时清理刚写入的孤立订阅缓存
+		_, _ = sub.RemoveCache(layout, name)
 		fmt.Fprintf(a.errOut(), "错误：写入 settings.json 失败：%v\n", err)
 		return 1
 	}
@@ -510,6 +591,10 @@ func (a *App) cmdSubAdd(ctx context.Context, layout paths.Layout, args []string)
 }
 
 func (a *App) cmdSubRm(ctx context.Context, layout paths.Layout, args []string) int {
+	if isHelpArg(args) {
+		fmt.Fprintln(a.out(), "用法：mh sub rm <名称>")
+		return 0
+	}
 	if len(args) != 1 {
 		fmt.Fprintln(a.errOut(), "用法：mh sub rm <名称>")
 		return 2
@@ -532,6 +617,9 @@ func (a *App) cmdSubRm(ctx context.Context, layout paths.Layout, args []string) 
 		return 1
 	}
 
+	prevActive := st.ActiveSub()
+	removedActive := prevActive != nil && prevActive.Name == target.Name
+
 	var next []settings.Subscription
 	for _, s := range st.Subscriptions {
 		if s.Name != target.Name {
@@ -539,7 +627,6 @@ func (a *App) cmdSubRm(ctx context.Context, layout paths.Layout, args []string) 
 		}
 	}
 	st.Subscriptions = next
-	removedActive := st.ActiveSubscription == target.Name
 	if removedActive {
 		if len(next) > 0 {
 			st.ActiveSubscription = next[0].Name
@@ -551,10 +638,13 @@ func (a *App) cmdSubRm(ctx context.Context, layout paths.Layout, args []string) 
 		fmt.Fprintf(a.errOut(), "错误：%v\n", err)
 		return 1
 	}
-	_ = os.Remove(layout.SubRawPath(target.Name))
-	cache := settings.LoadCache(layout)
-	delete(cache, target.Name)
-	_ = settings.SaveCache(layout, cache)
+	rawErr, cacheErr := sub.RemoveCache(layout, target.Name)
+	if rawErr != nil {
+		fmt.Fprintf(a.errOut(), "警告：删除订阅缓存文件失败：%v\n", rawErr)
+	}
+	if cacheErr != nil {
+		fmt.Fprintf(a.errOut(), "警告：更新订阅缓存索引失败：%v\n", cacheErr)
+	}
 
 	fmt.Fprintf(a.out(), "✓ 已删除订阅：%s\n", target.Name)
 	if removedActive && len(next) > 0 {
@@ -565,6 +655,10 @@ func (a *App) cmdSubRm(ctx context.Context, layout paths.Layout, args []string) 
 }
 
 func (a *App) cmdSubUse(ctx context.Context, layout paths.Layout, args []string) int {
+	if isHelpArg(args) {
+		fmt.Fprintln(a.out(), "用法：mh use <名称>")
+		return 0
+	}
 	if len(args) != 1 {
 		fmt.Fprintln(a.errOut(), "用法：mh use <名称>")
 		return 2
@@ -602,13 +696,24 @@ func (a *App) cmdSubUpdate(ctx context.Context, layout paths.Layout, args []stri
 		switch arg {
 		case "--all", "-a":
 			all = true
+		case "-h", "--help":
+			fmt.Fprintln(a.out(), "用法：mh sub update [名称|--all]")
+			return 0
 		default:
+			if strings.HasPrefix(arg, "-") {
+				fmt.Fprintf(a.errOut(), "错误：未知参数 %q\n", arg)
+				return 2
+			}
 			if pattern != "" {
 				fmt.Fprintln(a.errOut(), "用法：mh sub update [名称|--all]")
 				return 2
 			}
 			pattern = arg
 		}
+	}
+	if all && pattern != "" {
+		fmt.Fprintln(a.errOut(), "错误：--all 不能与订阅名称同时指定")
+		return 2
 	}
 
 	lock, err := paths.AcquireLock(layout.LockFile, lockTimeout)
@@ -725,7 +830,12 @@ func (a *App) cmdConfig(ctx context.Context, layout paths.Layout, args []string)
 	}
 
 	if rawOut {
-		fmt.Fprint(a.out(), config.RedactYAML(built.YAML))
+		dumped, err := config.DumpYAML(config.RedactConfig(built.Config))
+		if err != nil {
+			fmt.Fprintf(a.errOut(), "错误：脱敏序列化配置失败：%v\n", err)
+			return 1
+		}
+		fmt.Fprint(a.out(), dumped)
 		return 0
 	}
 
@@ -745,7 +855,15 @@ func (a *App) cmdConfig(ctx context.Context, layout paths.Layout, args []string)
 
 func (a *App) cmdOverwrite(ctx context.Context, layout paths.Layout, args []string) int {
 	if len(args) == 0 || args[0] == "list" || args[0] == "ls" {
-		st, _ := settings.Load(layout)
+		if len(args) > 1 {
+			if handled, rc := a.checkNoArgs(args[1:], "用法：mh ow [list|on|off]"); handled {
+				return rc
+			}
+		}
+		st, stErr := settings.Load(layout)
+		if stErr != nil {
+			fmt.Fprintf(a.errOut(), "警告：settings.json 异常：%v\n", stErr)
+		}
 		loaded := overwrite.LoadAll(layout.RootDir)
 		state := "已启用"
 		if !st.IsOverwriteEnabled() {
@@ -753,25 +871,13 @@ func (a *App) cmdOverwrite(ctx context.Context, layout paths.Layout, args []stri
 		}
 		fmt.Fprintf(a.out(), "覆写状态：%s（目录：%s）\n", state, layout.RootDir)
 		if len(loaded.OK) == 0 && len(loaded.Broken) == 0 {
-			fmt.Fprintln(a.out(), "  （暂无覆写文件，支持 overwrite*.py 与 overwrite*.yaml）")
-		}
-		active := st.ActiveSub()
-		scope := overwrite.Scope{}
-		if active != nil {
-			scope = overwrite.Scope{SubName: active.Name, SubURL: active.URL}
+			fmt.Fprintln(a.out(), "  （暂无覆写文件，支持 overwrite*.js / overwrite*.mjs 与 overwrite*.yaml）")
 		}
 		for _, e := range loaded.OK {
 			var tags []string
 			tags = append(tags, e.Kind)
 			if !e.Enabled {
 				tags = append(tags, "已禁用")
-			} else if e.Kind == "yaml" {
-				if sum := overwrite.SummarizeMatch(e.Match); sum != "" {
-					tags = append(tags, sum)
-				}
-				if active != nil && !overwrite.MatchesScope(e.Match, scope) {
-					tags = append(tags, "不适用")
-				}
 			}
 			fmt.Fprintf(a.out(), "  ✓ %-24s [%s]\n", e.Name, strings.Join(tags, ", "))
 		}
@@ -781,14 +887,14 @@ func (a *App) cmdOverwrite(ctx context.Context, layout paths.Layout, args []stri
 		for _, t := range loaded.Typos {
 			fmt.Fprintf(a.out(), "  ! %-24s 不会被加载（文件名拼写或扩展名近失）\n", t)
 		}
-		for _, js := range loaded.LegacyJS {
-			fmt.Fprintf(a.out(), "  ! %-24s 旧版 JS 覆写脚本已不再加载，请迁至 .py 或清理\n", js)
-		}
 		return 0
 	}
 
 	switch args[0] {
 	case "on", "off":
+		if handled, rc := a.checkNoArgs(args[1:], "用法：mh ow [list|on|off]"); handled {
+			return rc
+		}
 		lock, err := paths.AcquireLock(layout.LockFile, lockTimeout)
 		if err != nil {
 			fmt.Fprintf(a.errOut(), "错误：%v\n", err)
@@ -859,10 +965,13 @@ func (a *App) cmdLogs(ctx context.Context, layout paths.Layout, args []string) i
 	}
 
 	if follow {
-		cmd := exec.CommandContext(ctx, "/usr/bin/tail", "-n", strconv.Itoa(lines), "-f", layout.LogFile)
+		cmd := exec.CommandContext(ctx, "/usr/bin/tail", "-n", strconv.Itoa(lines), "-F", layout.LogFile)
 		cmd.Stdout = a.out()
 		cmd.Stderr = a.errOut()
 		if err := cmd.Run(); err != nil {
+			if ctx.Err() != nil {
+				return 0
+			}
 			return 1
 		}
 		return 0
@@ -875,28 +984,39 @@ func (a *App) cmdLogs(ctx context.Context, layout paths.Layout, args []string) i
 	}
 	defer f.Close()
 
-	var buf []string
+	ring := make([]string, lines)
+	idx := 0
+	total := 0
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
-		buf = append(buf, sc.Text())
-		if len(buf) > lines {
-			buf = buf[1:]
-		}
+		ring[idx] = sc.Text()
+		idx = (idx + 1) % lines
+		total++
 	}
-	for _, l := range buf {
-		fmt.Fprintln(a.out(), l)
+	if err := sc.Err(); err != nil {
+		fmt.Fprintf(a.errOut(), "错误：读取日志失败：%v\n", err)
+		return 1
+	}
+	start := 0
+	count := total
+	if total > lines {
+		start = idx
+		count = lines
+	}
+	for i := 0; i < count; i++ {
+		fmt.Fprintln(a.out(), ring[(start+i)%lines])
 	}
 	return 0
 }
 
 func (a *App) cmdUI(layout paths.Layout, args []string) int {
+	if isHelpArg(args) {
+		fmt.Fprintln(a.out(), "用法：mh ui [zash|dash|yacd]")
+		return 0
+	}
 	name := "zash"
 	if len(args) == 1 {
-		if args[0] == "-h" || args[0] == "--help" {
-			fmt.Fprintln(a.out(), "用法：mh ui [zash|dash|yacd]")
-			return 0
-		}
 		name = strings.ToLower(args[0])
 	} else if len(args) > 1 {
 		fmt.Fprintln(a.errOut(), "用法：mh ui [zash|dash|yacd]")
@@ -908,7 +1028,10 @@ func (a *App) cmdUI(layout paths.Layout, args []string) int {
 		return 2
 	}
 
-	st, _ := settings.Load(layout)
+	st, stErr := settings.Load(layout)
+	if stErr != nil {
+		fmt.Fprintf(a.errOut(), "警告：settings.json 异常：%v\n", stErr)
+	}
 	_, ctrlPort, err := st.GetPorts()
 	if err != nil {
 		ctrlPort = settings.DefaultControllerPort
@@ -916,15 +1039,14 @@ func (a *App) cmdUI(layout paths.Layout, args []string) int {
 	fmt.Fprintf(a.out(), "面板（%s）：%s\n", name, u)
 	fmt.Fprintf(a.out(), "控制器：http://127.0.0.1:%d\n", ctrlPort)
 	if st.ControllerSecret != "" {
-		fmt.Fprintln(a.out(), "密钥：已配置（见 ~/.mihomo-cli/settings.json）")
+		fmt.Fprintf(a.out(), "密钥：已配置（见 %s）\n", layout.SettingsFile)
 	}
 	return 0
 }
 
 func (a *App) cmdDoctor(ctx context.Context, layout paths.Layout, args []string) int {
-	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
-		fmt.Fprintln(a.out(), "用法：mh doctor")
-		return 0
+	if handled, rc := a.checkNoArgs(args, "用法：mh doctor"); handled {
+		return rc
 	}
 
 	okCount, failCount := 0, 0
@@ -940,53 +1062,139 @@ func (a *App) cmdDoctor(ctx context.Context, layout paths.Layout, args []string)
 		fmt.Fprintf(a.out(), "  ! %s\n", msg)
 	}
 
+	// 先加载本地配置、端口与覆写清单，再并发执行三类外部子进程探测，主协程仍按固定顺序汇报。
+	mixedPort, ctrlPort := settings.DefaultMixedPort, settings.DefaultControllerPort
+	st, stErr := settings.Load(layout)
+	var portsErr error
+	if stErr == nil {
+		if mp, cp, err := st.GetPorts(); err != nil {
+			portsErr = err
+		} else {
+			mixedPort, ctrlPort = mp, cp
+		}
+	}
+	loaded := overwrite.LoadAll(layout.RootDir)
+	bunBin := ""
+	if loaded.HasScript() {
+		bunBin = layout.ResolveBunBin()
+		if bunBin != "" {
+			layout.BunBin = bunBin
+		}
+	}
+	var active *settings.Subscription
+	if stErr == nil {
+		active = st.ActiveSub()
+	}
+
+	var (
+		kernelVer   string
+		state       service.State
+		built       *config.BuildResult
+		rawErr      error
+		buildErr    error
+		validateErr error
+		wg          sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		kernelVer = service.KernelVersion(ctx, layout.MihomoBin)
+	}()
+	go func() {
+		defer wg.Done()
+		state = service.GetRuntimeState(ctx, layout, mixedPort, ctrlPort)
+	}()
+	if active != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var raw []byte
+			raw, rawErr = sub.ReadRaw(layout, active.Name)
+			if rawErr != nil {
+				return
+			}
+			built, buildErr = config.BuildWithLoaded(ctx, layout, st, raw, overwrite.Scope{SubName: active.Name, SubURL: active.URL}, &loaded)
+			if buildErr != nil {
+				return
+			}
+			validateErr = config.ValidateWithKernel(ctx, layout, built.YAML)
+		}()
+	}
+	wg.Wait()
+
 	// 1. 内核检查
-	if ver := service.KernelVersion(ctx, layout.MihomoBin); ver != "" {
-		pass(fmt.Sprintf("内核就绪：%s（%s）", ver, layout.MihomoBin))
+	if kernelVer != "" {
+		pass(fmt.Sprintf("内核就绪：%s（%s）", kernelVer, layout.MihomoBin))
 	} else {
 		fail(fmt.Sprintf("未找到可用 mihomo 内核（%s），请运行 brew install mihomo", layout.MihomoBin))
 	}
 
 	// 2. settings & 端口
-	st, err := settings.Load(layout)
-	if err != nil {
-		fail(fmt.Sprintf("settings.json 异常：%v", err))
-		return 1
-	}
-	pass("settings.json 合法")
-	mixedPort, ctrlPort, err := st.GetPorts()
-	if err != nil {
-		fail(fmt.Sprintf("端口配置非法：%v", err))
+	if stErr != nil {
+		fail(fmt.Sprintf("settings.json 异常：%v", stErr))
 	} else {
-		pass(fmt.Sprintf("端口配置合法（mixed=%d, controller=%d）", mixedPort, ctrlPort))
+		pass("settings.json 合法")
+		if portsErr != nil {
+			fail(fmt.Sprintf("端口配置非法：%v", portsErr))
+		} else {
+			pass(fmt.Sprintf("端口配置合法（mixed=%d, controller=%d）", mixedPort, ctrlPort))
+		}
 	}
 
 	// 3. 覆写与配置真校验
-	loaded := overwrite.LoadAll(layout.RootDir)
+	owEnabled := st.IsOverwriteEnabled()
 	for _, b := range loaded.Broken {
-		fail(fmt.Sprintf("覆写文件损坏：%s（%s）", b.Name, b.Message))
+		if owEnabled {
+			fail(fmt.Sprintf("覆写文件损坏：%s（%s）", b.Name, b.Message))
+		} else {
+			warn(fmt.Sprintf("覆写文件损坏（当前覆写已关闭）：%s（%s）", b.Name, b.Message))
+		}
 	}
-	for _, js := range loaded.LegacyJS {
-		warn(fmt.Sprintf("发现旧版 JS 覆写脚本 %s（新版使用 Python3 .py 脚本，建议清理或迁移）", js))
+	for _, t := range loaded.Typos {
+		warn(fmt.Sprintf("覆写文件名近失不会被加载：%s（合法：overwrite.yaml / overwrite.*.yaml / overwrite*.js / overwrite*.mjs）", t))
 	}
-	if active := st.ActiveSub(); active == nil {
-		warn("尚未配置任何订阅")
-	} else if raw, err := sub.ReadRaw(layout, active.Name); err != nil {
-		fail(fmt.Sprintf("订阅 %s 缓存缺失：%v", active.Name, err))
-	} else if built, err := config.Build(ctx, layout, st, raw, overwrite.Scope{SubName: active.Name, SubURL: active.URL}); err != nil {
-		fail(fmt.Sprintf("配置合成失败：%v", err))
-	} else if err := config.ValidateWithKernel(ctx, layout, built.YAML); err != nil {
-		fail(fmt.Sprintf("mihomo -t 校验失败：%v", err))
-	} else {
-		pass(fmt.Sprintf("配置合成与内核校验通过（%s：%d 组 / %d 节点 / %d 规则）", active.Name, built.ProxyGroups, built.Proxies, built.Rules))
+	if loaded.HasScript() {
+		if bunBin != "" && paths.IsExecutableFile(bunBin) {
+			pass(fmt.Sprintf("JS 覆写运行时就绪：%s", bunBin))
+		} else if owEnabled {
+			fail("存在 JS 覆写脚本但未找到 bun 运行时，请运行 brew install bun")
+		} else {
+			warn("存在 JS 覆写脚本且未找到 bun 运行时（当前覆写已关闭；启用前请运行 brew install bun）")
+		}
+	}
+	if stErr == nil {
+		switch {
+		case active == nil:
+			warn("尚未配置任何订阅")
+		case rawErr != nil:
+			fail(fmt.Sprintf("订阅 %s 缓存缺失：%v", active.Name, rawErr))
+		case buildErr != nil:
+			fail(fmt.Sprintf("配置合成失败：%v", buildErr))
+		case validateErr != nil:
+			fail(fmt.Sprintf("mihomo -t 校验失败：%v", validateErr))
+		default:
+			pass(fmt.Sprintf("配置合成与内核校验通过（%s：%d 组 / %d 节点 / %d 规则）", active.Name, built.ProxyGroups, built.Proxies, built.Rules))
+		}
 	}
 
-	// 4. 服务状态与旧版 LaunchAgent 残留提示
-	state := service.GetState(ctx, layout, mixedPort, ctrlPort)
+	// 4. 服务状态、端口监听与旧版 LaunchAgent 残留提示（内核版本已在步骤 1 检查，此处不重复拉起 mihomo -v）
 	if state.Running {
-		pass(fmt.Sprintf("服务运行中（%s，PID %d）", layout.ServiceLabel, state.PID))
+		if state.MixedReady && state.CtrlReady {
+			pass(fmt.Sprintf("服务运行中（%s，PID %d，端口 %d/%d 在听）", layout.ServiceLabel, state.PID, mixedPort, ctrlPort))
+		} else {
+			fail(fmt.Sprintf("服务进程存在（%s，PID %d）但端口未完全就绪（mixed=%s, controller=%s）",
+				layout.ServiceLabel, state.PID, readyLabel(state.MixedReady), readyLabel(state.CtrlReady)))
+		}
 	} else {
-		warn(fmt.Sprintf("服务当前未运行（按需执行 mh start）"))
+		warn("服务当前未运行（按需执行 mh start）")
+		if state.MixedReady || state.CtrlReady {
+			warn(fmt.Sprintf("服务未运行但目标端口已有进程监听（mixed=%s, controller=%s），启动前请排查端口占用",
+				readyLabel(state.MixedReady), readyLabel(state.CtrlReady)))
+		}
+	}
+	if st, err := os.Stat(layout.LogFile); err == nil && st.Size() > 10*1024*1024 {
+		warn(fmt.Sprintf("日志文件较大（%.1f MiB：%s），可运行 mh stop && mh start 触发轮转",
+			float64(st.Size())/(1024*1024), layout.LogFile))
 	}
 	legacyPlist := filepath.Join(layout.LaunchAgentDir, "com.mihomo-cli.daemon.plist")
 	if _, err := os.Stat(legacyPlist); err == nil {

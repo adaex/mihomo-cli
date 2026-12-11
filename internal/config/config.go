@@ -3,7 +3,9 @@ package config
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -46,7 +48,7 @@ type BuildResult struct {
 	Report      overwrite.ApplyReport
 }
 
-// ParseYAML 解析订阅或配置文件内容为顶层映射。
+// ParseYAML 解析订阅或配置文件内容为顶层映射（并将嵌套非字符串键映射规整为 map[string]any）。
 func ParseYAML(raw []byte, label string) (map[string]any, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil, fmt.Errorf("%s为空", label)
@@ -55,7 +57,7 @@ func ParseYAML(raw []byte, label string) (map[string]any, error) {
 	if err := yaml.Unmarshal(raw, &parsed); err != nil {
 		return nil, fmt.Errorf("%s YAML 解析失败：%v", label, err)
 	}
-	m, ok := parsed.(map[string]any)
+	m, ok := overwrite.NormalizeInPlace(parsed).(map[string]any)
 	if !ok {
 		return nil, fmt.Errorf("%s顶层必须是映射（键值对）", label)
 	}
@@ -77,25 +79,37 @@ func DumpYAML(obj any) (string, error) {
 	return buf.String(), nil
 }
 
-// Build 将原始订阅 YAML、覆写文件（Python + YAML）、默认基线与系统锁定端口/控制面合成为最终配置。
+// Build 将原始订阅 YAML、覆写文件（JS + YAML）、默认基线与系统锁定端口/控制面合成为最终配置。
 func Build(ctx context.Context, layout paths.Layout, st *settings.Settings, subRaw []byte, scope overwrite.Scope) (*BuildResult, error) {
-	cfg, err := ParseYAML(subRaw, "订阅内容")
+	return BuildWithLoaded(ctx, layout, st, subRaw, scope, nil)
+}
+
+// BuildWithLoaded 使用已加载的覆写清单构建最终配置，避免调用方（如 doctor）重复扫描目录与解析 YAML。
+func BuildWithLoaded(ctx context.Context, layout paths.Layout, st *settings.Settings, subRaw []byte, scope overwrite.Scope, loaded *overwrite.LoadResult) (*BuildResult, error) {
+	cfg, err := prepareSubConfig(subRaw, "订阅内容")
 	if err != nil {
 		return nil, err
 	}
 
-	applySubscriptionDefaults(cfg)
-
 	var report overwrite.ApplyReport
 	if st.IsOverwriteEnabled() {
-		loaded := overwrite.LoadAll(layout.RootDir)
-		if len(loaded.Broken) > 0 {
-			return nil, fmt.Errorf("覆写配置错误：%s", loaded.Broken[0].Message)
+		var l overwrite.LoadResult
+		if loaded != nil {
+			l = *loaded
+		} else {
+			l = overwrite.LoadAll(layout.RootDir)
 		}
-		for _, typo := range loaded.Typos {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("警告：%q 不会被当作覆写文件加载（合法：overwrite.yaml / overwrite.*.yaml / overwrite*.py）", typo))
+		if len(l.Broken) > 0 {
+			msgs := make([]string, len(l.Broken))
+			for i, b := range l.Broken {
+				msgs[i] = b.Message
+			}
+			return nil, fmt.Errorf("覆写配置错误：%s", strings.Join(msgs, "；"))
 		}
-		merged, rep, err := overwrite.Apply(ctx, cfg, loaded.OK, scope)
+		for _, typo := range l.Typos {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("警告：%q 不会被当作覆写文件加载（合法：overwrite.yaml / overwrite.*.yaml / overwrite*.js / overwrite*.mjs）", typo))
+		}
+		merged, rep, err := applyLoadedOverwrites(ctx, layout, cfg, l, scope)
 		if err != nil {
 			return nil, err
 		}
@@ -106,8 +120,8 @@ func Build(ctx context.Context, layout paths.Layout, st *settings.Settings, subR
 		report.Warnings = append(report.Warnings, rep.Warnings...)
 	}
 
-	// 强制剥除全部入站与控制面锁定键（防止订阅或覆写劫持端口/控制器/CORS/认证）
-	for _, k := range overwrite.LockedConfigKeys {
+	// 强制剥除全部受保护顶层键（28 个入站/控制面锁定键及 tun，仅支持非提权 Mixed 模式）
+	for _, k := range overwrite.ProtectedConfigKeys {
 		delete(cfg, k)
 	}
 
@@ -118,10 +132,10 @@ func Build(ctx context.Context, layout paths.Layout, st *settings.Settings, subR
 	setDefault(cfg, "geo-update-interval", 24)
 	setDefault(cfg, "geodata-mode", true)
 	setDefault(cfg, "log-level", "warning")
-	if _, ok := cfg["profile"]; !ok {
-		cfg["profile"] = map[string]any{"store-selected": true}
-	} else if pm, ok := cfg["profile"].(map[string]any); ok {
+	if pm, ok := cfg["profile"].(map[string]any); ok {
 		setDefault(pm, "store-selected", true)
+	} else if v, exists := cfg["profile"]; !exists || v == nil {
+		cfg["profile"] = map[string]any{"store-selected": true}
 	}
 
 	// 注入唯一权威入站与控制面配置
@@ -156,15 +170,21 @@ func Build(ctx context.Context, layout paths.Layout, st *settings.Settings, subR
 	}, nil
 }
 
-// ValidateWithKernel 调用 `mihomo -t -d <data> -f <tmp>` 执行真实内核语法与语义校验。
+// ValidateWithKernel 调用 `mihomo -t -d <data> -f <tmp>` 执行真实内核语法与语义校验（只读安全，不建数据目录）。
 func ValidateWithKernel(ctx context.Context, layout paths.Layout, yamlContent string) error {
-	if _, err := os.Stat(layout.MihomoBin); err != nil {
-		return fmt.Errorf("未找到 mihomo 内核（%s），请运行：brew install mihomo", layout.MihomoBin)
+	if !paths.IsExecutableFile(layout.MihomoBin) {
+		return fmt.Errorf("未找到可用 mihomo 内核（%s），请运行：brew install mihomo", layout.MihomoBin)
 	}
-	if err := layout.EnsureDirs(); err != nil {
-		return err
+	dataDir := layout.DataDir
+	if st, err := os.Stat(dataDir); err != nil || !st.IsDir() {
+		tmpData, err := os.MkdirTemp("", "mihomo-cli-data-*")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(tmpData)
+		dataDir = tmpData
 	}
-	tmp, err := os.CreateTemp(layout.RuntimeDir, ".check-*.yaml")
+	tmp, err := os.CreateTemp("", "mihomo-cli-check-*.yaml")
 	if err != nil {
 		return err
 	}
@@ -181,23 +201,140 @@ func ValidateWithKernel(ctx context.Context, layout paths.Layout, yamlContent st
 
 	c, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(c, layout.MihomoBin, "-t", "-d", layout.DataDir, "-f", tmpPath)
+	cmd := exec.CommandContext(c, layout.MihomoBin, "-t", "-d", dataDir, "-f", tmpPath)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("mihomo 配置校验未通过：\n%s", strings.TrimSpace(string(out)))
+		if errors.Is(c.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("mihomo 配置校验超时（超过 15s）")
+		}
+		detail := strings.TrimSpace(string(out))
+		if detail == "" {
+			detail = err.Error()
+		}
+		return fmt.Errorf("mihomo 配置校验未通过：\n%s", detail)
 	}
 	return nil
 }
 
-// RedactYAML 脱敏打印最终 YAML 中的 secret 字段。
-func RedactYAML(raw string) string {
-	lines := strings.Split(raw, "\n")
-	for i, line := range lines {
-		if strings.HasPrefix(line, "secret:") {
-			lines[i] = "secret: \"***\""
-		}
+var (
+	redactSecretKeys = map[string]struct{}{
+		"password":       {},
+		"uuid":           {},
+		"private-key":    {},
+		"pre-shared-key": {},
+		"psk":            {},
+		"auth-str":       {},
+		"auth":           {},
+		"authorization":  {},
+		"cookie":         {},
+		"obfs-password":  {},
+		"token":          {},
+		"secret":         {},
 	}
-	return strings.Join(lines, "\n")
+	redactURLProviderKeys = map[string]struct{}{
+		"proxy-providers": {},
+		"rule-providers":  {},
+	}
+)
+
+// RedactConfig 返回深拷贝且脱敏后的配置映射（掩码各类节点/控制面凭据、数字口令、认证头及 provider URL token）。
+func RedactConfig(cfg map[string]any) map[string]any {
+	out, ok := redactWalk(cfg, false).(map[string]any)
+	if !ok {
+		return map[string]any{}
+	}
+	return out
+}
+
+func redactSecretValue(v any) any {
+	switch x := v.(type) {
+	case nil:
+		return nil
+	case string:
+		if x == "" {
+			return ""
+		}
+		return "***"
+	case []any:
+		dst := make([]any, len(x))
+		for i, item := range x {
+			dst[i] = redactSecretValue(item)
+		}
+		return dst
+	case map[string]any:
+		return redactWalk(x, false)
+	default:
+		return "***"
+	}
+}
+
+func redactWalk(node any, withinProvider bool) any {
+	switch x := node.(type) {
+	case map[string]any:
+		dst := make(map[string]any, len(x))
+		for k, v := range x {
+			lk := strings.ToLower(k)
+			if _, isSec := redactSecretKeys[lk]; isSec {
+				dst[k] = redactSecretValue(v)
+				continue
+			}
+			if withinProvider && lk == "url" {
+				if s, isStr := v.(string); isStr && s != "" {
+					dst[k] = MaskURL(s)
+					continue
+				}
+			}
+			_, isProv := redactURLProviderKeys[lk]
+			dst[k] = redactWalk(v, withinProvider || isProv)
+		}
+		return dst
+	case []any:
+		dst := make([]any, len(x))
+		for i, item := range x {
+			dst[i] = redactWalk(item, withinProvider)
+		}
+		return dst
+	default:
+		return node
+	}
+}
+
+// prepareSubConfig 解析原始订阅 YAML 并应用与 Build 一致的本地默认规整。
+func prepareSubConfig(subRaw []byte, label string) (map[string]any, error) {
+	cfg, err := ParseYAML(subRaw, label)
+	if err != nil {
+		return nil, err
+	}
+	applySubscriptionDefaults(cfg)
+	return cfg, nil
+}
+
+// applyLoadedOverwrites 按需解析 Bun 运行时并执行已加载的覆写清单。
+func applyLoadedOverwrites(ctx context.Context, layout paths.Layout, cfg map[string]any, loaded overwrite.LoadResult, scope overwrite.Scope) (map[string]any, overwrite.ApplyReport, error) {
+	bunBin := ""
+	if loaded.HasScript() {
+		bunBin = layout.ResolveBunBin()
+	}
+	return overwrite.Apply(ctx, bunBin, cfg, loaded.OK, scope)
+}
+
+// EvaluateOverwrites 在与 Build 完全一致的预处理输入下评估覆写命中态（供 status 只读展示）。
+func EvaluateOverwrites(ctx context.Context, layout paths.Layout, subRaw []byte, loaded overwrite.LoadResult, scope overwrite.Scope) (overwrite.ApplyReport, error) {
+	cfg, err := prepareSubConfig(subRaw, "订阅")
+	if err != nil {
+		return overwrite.ApplyReport{}, err
+	}
+	_, rep, err := applyLoadedOverwrites(ctx, layout, cfg, loaded, scope)
+	return rep, err
+}
+
+// MaskURL 对 URL 中的路径与查询参数脱敏，防泄露 token。
+func MaskURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return "***"
+	}
+	return fmt.Sprintf("%s://%s/***", u.Scheme, u.Host)
 }
 
 func setDefault(m map[string]any, key string, val any) {
@@ -213,6 +350,7 @@ func sliceLen(v any) int {
 	return 0
 }
 
+// applySubscriptionDefaults 执行纯本地订阅优化：补齐 url-test 默认容差并收敛重复国内 DNS。
 func applySubscriptionDefaults(cfg map[string]any) {
 	if groups, ok := cfg["proxy-groups"].([]any); ok {
 		for _, g := range groups {
